@@ -32,6 +32,7 @@ const MALLS = Object.freeze({
 
 const DEFAULT_OPENAI_MODEL = "gpt-5.6-luna";
 const DETAIL_COLLECTION_MAX_PAGES = 20;
+const POPULAR_INVENTORY_PAGE_SIZE = 100;
 
 const DEFAULT_RUN_CONFIG = Object.freeze({
   mall: "cheonyu",
@@ -380,8 +381,16 @@ function resolveRunConfig(
   const newProductOptionAccount = collectionKind === "newProducts" && Boolean(accountId && accountPw);
   const keepAccount = !anonymousCollection || newProductOptionAccount;
   const inventoryBest = collectionKind === "inventory" ? String(input.inventoryBest || "attention") : "";
-  if (collectionKind === "inventory" && !["attention", "stationery", "snack"].includes(inventoryBest)) {
-    throw new Error("재고 파악 세부항목을 선택하세요: 주목받는 베스트, 문구점 베스트, 과자 베스트");
+  if (collectionKind === "inventory" && !["attention", "stationery", "snack", "popular"].includes(inventoryBest)) {
+    throw new Error("재고 파악 세부항목을 선택하세요: 주목받는 베스트, 문구점 베스트, 과자 베스트, 인기상품");
+  }
+  let inventoryProductLimit;
+  if (inventoryBest === "popular") {
+    const value = input.inventoryProductLimit;
+    inventoryProductLimit = typeof value === "string" && /^\d+$/.test(value.trim()) ? Number(value) : value;
+    if (!Number.isSafeInteger(inventoryProductLimit) || inventoryProductLimit < 1) {
+      throw new Error("인기상품 수집 범위에 1 이상의 정수로 상품 수를 입력하세요.");
+    }
   }
   const collectionMode = String(
     collectionKind ? (anonymousCollection ? "detail" : "general") :
@@ -478,6 +487,7 @@ function resolveRunConfig(
     saleStatusOnly,
     changeType,
     inventoryBest,
+    inventoryProductLimit,
     consumerPriceOnly: Boolean(collectionKind) && !inventoryOnly,
     longTermDays: pickInputInteger(input, "longTermDays", 90, 1),
     collectionMode,
@@ -488,7 +498,7 @@ function resolveRunConfig(
     pageStart: inventoryOnly || collectionKind === "newProducts" ? 1 : pageStart,
     pageEnd: inventoryOnly || collectionKind === "newProducts" ? 0 : pageEnd,
     pageOrder: inventoryOnly || collectionKind === "newProducts" ? "forward" : pageOrder,
-    pageSize,
+    pageSize: inventoryBest === "popular" ? POPULAR_INVENTORY_PAGE_SIZE : pageSize,
 
     maxPerPage: pickInputInteger(
       input,
@@ -588,6 +598,7 @@ function toSafeConfig(config) {
     saleStatusOnly: config.saleStatusOnly,
     changeType: config.changeType,
     inventoryBest: config.inventoryBest,
+    inventoryProductLimit: config.inventoryProductLimit,
     longTermDays: config.longTermDays,
     mall: config.mall,
     mallLabel: config.mallLabel,

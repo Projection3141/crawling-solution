@@ -40,9 +40,9 @@ function detail(id) {
     <div id="tab_01"><img src="https://image1.cheonyu.com/image/product/detail.jpg"></div></div>`;
 }
 function browserFixture(handler, { beforeGoto, getProbeIp = () => "192.0.2.1" } = {}) {
-  const requests = [], contexts = [], pages = [];
+  const requests = [], contexts = [], pages = [], stockSelections = [];
   let popupSubmissions = 0;
-  return { requests, contexts, get popupSubmissions() { return popupSubmissions; },
+  return { requests, contexts, stockSelections, get popupSubmissions() { return popupSubmissions; },
     browserType: { async launch(options) {
       const browser = await chromium.launch(options);
       return { close: () => browser.close(), async newContext(options) {
@@ -54,6 +54,7 @@ function browserFixture(handler, { beforeGoto, getProbeIp = () => "192.0.2.1" } 
           return { ok: () => true, json: async () => ({ proxy: { ip: getProbeIp(contextNo) } }), dispose: async () => {} };
         };
         await context.exposeFunction("fixtureCartSubmission", () => { popupSubmissions++; });
+        await context.exposeFunction("fixtureStockSelection", ids => stockSelections.push(ids));
         context.on("page", page => {
           pages.push(page);
           if (beforeGoto) {
@@ -97,6 +98,16 @@ test("new classifications enforce login and fixed complete scope", () => {
   assert.throws(() => config("restock"), /계정 정보/);
   assert.equal(config("restock", { accountId: "member", accountPw: "fixture" }).collectionKind, "changes");
   assert.equal(config("inventory").inventoryBest, "attention");
+});
+
+test("popular inventory requires a login and a positive whole product count", () => {
+  const popular = { inventoryBest: "popular", inventoryProductLimit: "3" };
+  assert.equal(config("inventory", popular).inventoryProductLimit, 3);
+  assert.throws(() => config("inventory", { ...popular, accountId: "", accountPw: "" }), /계정 정보/);
+  for (const invalid of [undefined, "", 0, -1, 1.5, "10x", Infinity, Number.MAX_SAFE_INTEGER + 1]) {
+    assert.throws(() => config("inventory", { ...popular, inventoryProductLimit: invalid }), /인기상품 수집 범위/);
+  }
+  assert.equal(config("inventory", { inventoryBest: "snack" }).inventoryBest, "snack");
 });
 
 test("months use Seoul calendar boundaries, and entry links and pagination stay within the requested scope", () => {
@@ -226,6 +237,151 @@ function memberFixture(best, html = bestPage(), options) {
     throw new Error("Unexpected request " + url.pathname);
   }, options);
 }
+
+const popularCatalog = { path: "/product/list.html" };
+
+function popularPage(products, lastPage, extraPagination = "") {
+  const cartPopups = Object.fromEntries(products.filter(({ sold }) => !sold).map(({ id, stock }) => [id,
+    `<div class="many_add" data-product-id="${id}"><div class="subject"><p>상품 ${id}</p></div>
+      <table id="opSelectedList"><tbody>${popupRow("", stock)}</tbody></table></div>`,
+  ]));
+  const cards = products.map(({ id, sold, omitCheckbox }) => {
+    const html = product(id, sold);
+    return omitCheckbox ? html.replace(/<input name="inPcheck"[^>]*>/, "") : html;
+  });
+  return logout + `<div id="sub_list"><ul>${cards.join("")}</ul>
+    <div class="pagination"><a href="?page=${lastPage}">끝</a>${extraPagination}</div></div>
+    <button class="all_add_btn" onclick="openStockPopup()">장바구니 일괄담기</button><div id="popups"></div>
+    <script>
+      const cartPopups = ${JSON.stringify(cartPopups)};
+      function openStockPopup() {
+        const ids = Array.from(document.querySelectorAll('[name=inPcheck]:checked'), checkbox => checkbox.value);
+        window.fixtureStockSelection(ids);
+        document.querySelector('#popups').innerHTML = ids.map(id => cartPopups[id]).join('');
+      }
+      window.setOption = () => window.fixtureCartSubmission();
+      window.closeCartIn = () => { document.querySelector('#popups').innerHTML = ''; };
+    </script>`;
+}
+
+function catalogPageNumbers(fixture) {
+  return fixture.requests.filter(url => url.pathname === popularCatalog.path).map(url => {
+    assert.equal(url.searchParams.get("cateIDX"), "17");
+    assert.equal(url.searchParams.get("s2"), "2");
+    assert.equal(url.searchParams.get("viewType"), "1");
+    assert.equal(url.searchParams.get("listSize"), "100");
+    return Number(url.searchParams.get("page"));
+  });
+}
+
+test("popular inventory preserves rank and selects exactly the requested products across pages", async () => {
+  const fixture = memberFixture(popularCatalog, url => {
+    const page = Number(url.searchParams.get("page"));
+    const pages = [
+      [{ id: 74209, stock: 12 }, { id: 74203, stock: 7 }],
+      [{ id: 74203, stock: 7 }, { id: 74201, stock: 5 }, { id: 74205, stock: 18 }],
+      [{ id: 74211, stock: 11 }],
+    ];
+    return popularPage(pages[page - 1], pages.length);
+  });
+  const result = await runCollection(config("inventory", { inventoryBest: "popular", inventoryProductLimit: 3,
+    pageStart: 6, pageEnd: 8, pageOrder: "reverse" }), { runId: "popular-ranked", browserType: fixture.browserType });
+  assert.deepEqual(catalogPageNumbers(fixture), [1, 2]);
+  assert.deepEqual(fixture.stockSelections, [["74209", "74203"], ["74201"]]);
+  assert.deepEqual(result.payload.products.map(product => [product.id, product.stockQuantity]),
+    [["74209", 12], ["74203", 7], ["74201", 5]]);
+  assert.equal(result.payload.summary.collectedProductCount, 3);
+  assert.equal(fixture.requests.filter(url => url.pathname === "/member/loginResult.html").length, 1);
+  assert.match(fixture.contexts[0].proxy.username, /sessionduration-60$/);
+});
+
+test("popular inventory stops at the last ranked page when fewer products exist", async () => {
+  const fixture = memberFixture(popularCatalog, url => {
+    const page = Number(url.searchParams.get("page"));
+    return popularPage([{ id: 74305 - page, sold: true, omitCheckbox: page === 1 }], 2,
+      '<a href="?cateIDX=17&s2=1&listSize=100&page=9999">신상품 마지막</a>') +
+      `<aside><ul>${product(74308, true)}</ul></aside>`;
+  });
+  const result = await runCollection(config("inventory", { inventoryBest: "popular", inventoryProductLimit: 10 }),
+    { runId: "popular-short", browserType: fixture.browserType });
+  assert.deepEqual(catalogPageNumbers(fixture), [1, 2]);
+  assert.deepEqual(result.payload.products.map(product => [product.id, product.saleStatus]),
+    [["74304", "SOLD_OUT"], ["74303", "SOLD_OUT"]]);
+  assert.equal(fixture.stockSelections.length, 0);
+});
+
+test("popular inventory rejects a changed sort before reading stock", async () => {
+  const fixture = memberFixture(popularCatalog, `<script>
+    const url = new URL(location.href);
+    url.searchParams.set('s2', '1');
+    history.replaceState(null, '', url);
+  </script>` + popularPage([{ id: 74389, stock: 2 }], 1));
+  await assert.rejects(runCheonyuLifecycle(config("inventory", { inventoryBest: "popular", inventoryProductLimit: 1 }),
+    { browserType: fixture.browserType }), /다른 페이지로 이동/);
+  assert.deepEqual(catalogPageNumbers(fixture), [1]);
+  assert.equal(fixture.stockSelections.length, 0);
+});
+
+test("popular inventory preserves completed pages and stops when the site blocks access", async () => {
+  for (const status of [403, 429]) {
+    const fixture = memberFixture(popularCatalog, url => url.searchParams.get("page") === "1"
+      ? popularPage([{ id: 74391, sold: true }], 3)
+      : { status, body: "blocked" });
+    const runId = `popular-blocked-${status}`;
+    await assert.rejects(runCollection(config("inventory", { inventoryBest: "popular", inventoryProductLimit: 3 }),
+      { runId, browserType: fixture.browserType }), new RegExp(String(status)));
+    assert.deepEqual(catalogPageNumbers(fixture), [1, 2]);
+    assert.equal(fixture.contexts.length, 1);
+    assert.equal(fixture.requests.filter(url => url.pathname === "/member/loginResult.html").length, 1);
+    const output = path.join(root, "cheonyu", runId);
+    const checkpoint = JSON.parse(fs.readFileSync(path.join(output, "general-checkpoint.json")));
+    assert.equal(checkpoint.savedThroughPage, 1);
+    assert.deepEqual(checkpoint.savedPages, [1]);
+    const partial = JSON.parse(fs.readFileSync(path.join(output, "result.json")));
+    assert.deepEqual(partial.map(product => product.id), ["74391"]);
+  }
+});
+
+test("popular inventory saves verified stock without checkpointing a page with missing stock", async () => {
+  const fixture = memberFixture(popularCatalog, url => url.searchParams.get("page") === "1"
+    ? popularPage([{ id: 74494, sold: true }], 3)
+    : popularPage([{ id: 74493, stock: 8 }, { id: 74492, stock: "" }], 3));
+  const runId = "popular-partial-page";
+  const cfg = { ...config("inventory", { inventoryBest: "popular", inventoryProductLimit: 3 }), inventoryPopupWaitMs: 500 };
+  await assert.rejects(runCollection(cfg, { runId, browserType: fixture.browserType }), /재고를 확인하지 못했습니다 \(74492\)/);
+  assert.deepEqual(catalogPageNumbers(fixture), [1, 2]);
+  const output = path.join(root, "cheonyu", runId);
+  const checkpoint = JSON.parse(fs.readFileSync(path.join(output, "general-checkpoint.json")));
+  assert.equal(checkpoint.savedThroughPage, 1);
+  assert.deepEqual(checkpoint.savedPages, [1]);
+  const partial = JSON.parse(fs.readFileSync(path.join(output, "result.json")));
+  assert.deepEqual(partial.map(product => product.id), ["74494", "74493"]);
+  assert.equal(partial[0].saleStatus, "SOLD_OUT");
+  assert.equal(partial[1].stockQuantity, 8);
+});
+
+test("popular inventory retries the unfinished page after a verified temporary proxy fault", async () => {
+  const attemptedPages = [], saved = [];
+  const fixture = memberFixture(popularCatalog, url => {
+    const page = Number(url.searchParams.get("page"));
+    return popularPage([{ id: 74480 - page, sold: true }], 2);
+  }, {
+    beforeGoto(url, contextNo) {
+      if (url.pathname !== popularCatalog.path) return;
+      const page = Number(url.searchParams.get("page"));
+      attemptedPages.push([contextNo, page]);
+      if (contextNo === 1 && page === 2) throw new Error("page.goto: net::ERR_TUNNEL_CONNECTION_FAILED");
+    },
+  });
+  const result = await runCheonyuLifecycle(config("inventory", { inventoryBest: "popular", inventoryProductLimit: 2 }), {
+    browserType: fixture.browserType,
+    probeTunnel: async () => ({ statusCode: 502 }),
+    onCycleArchive: ({ cycleNo, products }) => saved.push([cycleNo, products[0].productId]),
+  });
+  assert.deepEqual(attemptedPages, [[1, 1], [1, 2], [2, 2]]);
+  assert.deepEqual(saved, [[1, "74479"], [2, "74478"]]);
+  assert.deepEqual(result.products.map(product => product.productId), ["74479", "74478"]);
+});
 
 test("best inventory resumes the unfinished page after a verified tunnel fault and stops on CONNECT 407", async () => {
   const best = BEST_COLLECTIONS.attention;

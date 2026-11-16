@@ -425,13 +425,16 @@ function isSameCheonyuListUrl(currentUrl, expectedUrl) {
     const expected = new URL(expectedUrl);
     const normalizeHost = (value) =>
       String(value || "").toLowerCase().replace(/^www\./, "");
-    const comparedSearchParams = ["page", "cateIDX", "listSize"];
+    const comparedSearchParams = expected.searchParams.has("s2")
+      ? [...expected.searchParams.keys()]
+      : ["page", "cateIDX", "listSize"];
 
     return (
       normalizeHost(current.hostname) === normalizeHost(expected.hostname) &&
+      current.protocol === expected.protocol && current.port === expected.port &&
       current.pathname === expected.pathname &&
       comparedSearchParams.every(
-        (key) => current.searchParams.get(key) === expected.searchParams.get(key),
+        (key) => (current.searchParams.get(key) ?? "") === (expected.searchParams.get(key) ?? ""),
       )
     );
   } catch {
@@ -747,19 +750,27 @@ function parseListHtml(html, pageNo, config) {
   const collectDetailFields = config.collectionMode === "detail";
   const candidates = [];
 
-  const listElements = config.anonymousCollection
+  const popular = config.inventoryBest === "popular";
+  const rankedCards = new Set();
+  const listScope = $("#sub_list").first();
+  const rankedSelector = `${selectors.productLink}, ${selectors.productCheck}`;
+  const listElements = popular ? (listScope.length ? listScope.find(rankedSelector) : $(rankedSelector)).toArray()
+    : config.anonymousCollection
     ? $(selectors.productLink).toArray().filter((element, index, elements) =>
       elements.findIndex(other => $(other).closest("li")[0] === $(element).closest("li")[0]) === index)
     : $(selectors.productCheck).toArray();
   $(listElements).each((index, check) => {
     const item = $(check).closest("li");
-    const productId = config.anonymousCollection
-      ? new URL($(check).attr("href"), config.baseUrl).searchParams.get("qIDX") || ""
-      : $(check).attr("value") || "";
-
-    if (!productId || !item.length) return;
+    if (!item.length || (popular && rankedCards.has(item[0]))) return;
+    if (popular) rankedCards.add(item[0]);
 
     const href = item.find(selectors.productLink).first().attr("href") || "";
+    let productId = popular ? item.find(selectors.productCheck).first().attr("value") : $(check).attr("value");
+    if (config.anonymousCollection || (popular && !productId)) {
+      const link = config.anonymousCollection ? $(check).attr("href") : href;
+      productId = link && new URL(link, config.baseUrl).searchParams.get("qIDX");
+    }
+    if (!productId) return;
     const productName = normalizeProductName(
       item.find(selectors.productName).first().text() ||
       item.find(selectors.productImage).first().attr("alt") ||
@@ -784,7 +795,7 @@ function parseListHtml(html, pageNo, config) {
       sourceMall: config.mall,
       categoryCode: config.category,
       page: pageNo,
-      index,
+      index: popular ? candidates.length : index,
       productId,
       productName,
       productUrl,
@@ -2963,12 +2974,20 @@ async function resetCheonyuBulkListPage(
     `${pageNo}페이지 하드 리셋`,
     signal,
     {
-      readySelector:
+      readySelector: config.inventoryBest === "popular" ? "" :
         `${CHEONYU_SITE.selectors.list.productCheck}, ` +
         `${CHEONYU_SITE.selectors.list.productLink}`,
       maxAttempts: 6,
     },
   );
+  if (config.inventoryBest === "popular") {
+    if (!parseLoginState(await page.content()).loggedIn) {
+      throw Object.assign(new Error("인기상품 목록에서 로그인 상태가 해제되었습니다."), { code: "CHEONYU_LOGIN_REQUIRED" });
+    }
+    if (!isSameCheonyuListUrl(page.url(), listUrl)) {
+      throw new Error("요청한 천유 인기상품 목록 대신 다른 페이지로 이동했습니다.");
+    }
+  }
 }
 
 const cheonyuPopupWorkloadTrackers = new WeakMap();
@@ -4502,6 +4521,7 @@ module.exports = {
   detectCatalog,
   findCheonyuProductsByIds,
   getCheonyuCartFallbackProductIds,
+  isSameCheonyuListUrl,
   loginCheonyu,
   parseCatalogInfo,
   parseListHtml,

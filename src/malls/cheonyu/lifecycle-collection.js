@@ -1,7 +1,8 @@
 const cheerio = require("cheerio");
 const { chromium } = require("playwright");
 const { performance } = require("node:perf_hooks");
-const { parseListHtml, collectCheonyuPopupStock } = require("./site");
+const { buildListUrl, isSameCheonyuListUrl, parseListHtml, parseTotalProductCount,
+  collectCheonyuPopupStock } = require("./site");
 const { collectCheonyuDetails } = require("./detail");
 const { createCheonyuPopupInventoryItems } = require("./cart-stock");
 const { createNewProductOptionProbe, getDetailOptionHints } = require("./new-product-options");
@@ -19,6 +20,7 @@ const BEST_COLLECTIONS = Object.freeze({
   stationery: { label: "문구점 베스트", path: "/product/bests_offline.html" },
   snack: { label: "과자 베스트", path: "/product/bests_snack.html" },
 });
+const POPULAR_LIST = "/product/list.html?viewType=1&s1=&s2=2&s3=&s4=&s5=&searchKind=&searchDate=";
 
 function getRecentMonths(now = new Date()) {
   const parts = new Intl.DateTimeFormat("en", { timeZone: "Asia/Seoul", year: "numeric", month: "numeric" })
@@ -62,13 +64,18 @@ function buildLifecycleListUrl(entry, month, pageNo, pageSize) {
 function parseLifecyclePage(html, url, pageNo, config) {
   const $ = cheerio.load(html);
   const current = new URL(url);
-  const products = parseListHtml(html, pageNo, { ...config, category: "ALL" });
-  let lastPage = pageNo;
+  const popular = config.inventoryBest === "popular";
+  const products = parseListHtml(html, pageNo, { ...config, category: popular ? config.category : "ALL" });
+  const total = popular ? parseTotalProductCount(html) : 0;
+  let lastPage = total ? Math.max(pageNo, Math.ceil(total / config.pageSize)) : pageNo;
   $(".pagination a[href], .paging a[href], a[rel='last']").each((_, element) => {
     try {
       const next = new URL($(element).attr("href"), current);
-      if (next.origin !== current.origin || next.pathname !== current.pathname ||
-          next.searchParams.get("searchDate") !== current.searchParams.get("searchDate") ||
+      if (next.origin !== current.origin || next.pathname !== current.pathname) return;
+      if (popular) {
+        if ([...current.searchParams].some(([key, value]) =>
+          key !== "page" && next.searchParams.has(key) && next.searchParams.get(key) !== value)) return;
+      } else if (next.searchParams.get("searchDate") !== current.searchParams.get("searchDate") ||
           (next.searchParams.get("cateIDX") || "ALL") !== "ALL") return;
       const number = Number(next.searchParams.get("page"));
       if (Number.isSafeInteger(number) && number > lastPage) lastPage = number;
@@ -79,7 +86,7 @@ function parseLifecyclePage(html, url, pageNo, config) {
   const empty = /(?:상품|제품)(?:이|은|가|\s)*없습니다|(?:등록된|검색된|검색 결과).*없습니다/.test(text) ||
     ($("#ProductCount").length > 0 && /^0$/.test($("#ProductCount").text().trim()));
   if (!products.length && (!empty || pageNo !== 1 || lastPage > 1)) {
-    throw new Error(`${current.searchParams.get("searchDate") || "베스트"} ${pageNo}페이지의 상품 목록을 확인하지 못했습니다.`);
+    throw new Error(`${popular ? "인기상품" : current.searchParams.get("searchDate") || "베스트"} ${pageNo}페이지의 상품 목록을 확인하지 못했습니다.`);
   }
   return { products, lastPage, empty };
 }
@@ -89,18 +96,23 @@ async function openPage(page, url, config, signal) {
     timeoutMs: config.navigationTimeoutMs, maxAttempts: 2, handoffProxyFailure: config.collectionKind === "inventory" });
   throwIfAborted(signal);
   const html = await page.content();
-  if (config.collectionKind === "inventory") requireLifecycleLogin(html, "베스트 목록에서 로그인 상태가 해제되었습니다.");
+  if (config.collectionKind === "inventory") requireLifecycleLogin(html, "재고 파악 목록에서 로그인 상태가 해제되었습니다.");
   const current = new URL(page.url());
   const expected = new URL(url);
-  if (current.origin !== expected.origin || current.pathname !== expected.pathname ||
-      ["searchDate", "page", "cateIDX"].some(key => current.searchParams.get(key) !== expected.searchParams.get(key))) {
+  const matches = config.inventoryBest === "popular" ? isSameCheonyuListUrl(current, expected)
+    : current.origin === expected.origin && current.pathname === expected.pathname &&
+      ["searchDate", "page", "cateIDX"].every(key => current.searchParams.get(key) === expected.searchParams.get(key));
+  if (!matches) {
     throw new Error("요청한 천유 목록 대신 다른 페이지로 이동했습니다. 로그인과 목록 주소를 확인하세요.");
   }
   return html;
 }
 
 async function collectBestInventory(connection, config, { label, onProgress, onCycleArchive, startedAt }) {
-  const entry = await connection.read(1, ({ home }) => findLifecycleEntry(home, config));
+  const popular = config.inventoryBest === "popular";
+  const listConfig = popular ? { ...config, category: "17", listUrl: POPULAR_LIST } : config;
+  const limit = popular ? config.inventoryProductLimit : Infinity;
+  const entry = popular ? null : await connection.read(1, ({ home }) => findLifecycleEntry(home, config));
   const products = [], inventoryItems = [], popupOptionItems = [];
   const seen = new Set(), signatures = new Set();
   const pageRange = { mode: "auto", pageStart: 1, pageEnd: 1, requestedPageEnd: 0,
@@ -108,32 +120,56 @@ async function collectBestInventory(connection, config, { label, onProgress, onC
     scope: config.inventoryBest, months: [] };
   for (let pageNo = 1; pageNo <= pageRange.pageEnd; pageNo++) {
     if (pageNo > 1) await sleepWithSignal(config.requestDelayMs, connection.signal);
-    const url = buildLifecycleListUrl(entry, null, pageNo, config.pageSize);
+    const url = popular ? buildListUrl(pageNo, listConfig) : buildLifecycleListUrl(entry, null, pageNo, config.pageSize);
+    let pendingTargetIds;
     const { listing, signature, unique, popup, rows } = await connection.read(pageNo, async ({ page, signal }) => {
       const html = await openPage(page, url, config, signal);
-      const listing = parseLifecyclePage(html, url, pageNo, config);
+      const listing = parseLifecyclePage(html, url, pageNo, listConfig);
       const signature = listing.products.map(product => String(product.productId)).sort().join(",");
       if (signature && signatures.has(signature)) throw new Error(`${label} ${pageNo}페이지에서 같은 상품 목록이 반복되었습니다.`);
-      const unique = listing.products.filter(product => !seen.has(String(product.productId)))
+      const pageIds = popular ? new Set() : null;
+      const unique = listing.products.filter(product => {
+        const id = String(product.productId);
+        if (seen.has(id) || pageIds?.has(id)) return false;
+        pageIds?.add(id);
+        return true;
+      }).slice(0, limit - products.length)
         .map(product => ({ ...product, page: pageNo, sourcePage: pageNo, sourceMonth: null, listUrl: url }));
+      const targetIds = unique.map(product => String(product.productId));
+      if (popular && pendingTargetIds && (targetIds.length !== pendingTargetIds.length ||
+          targetIds.some((id, index) => id !== pendingTargetIds[index]))) {
+        throw new Error(`${label} · 재연결 중 ${pageNo}페이지의 상품 순위가 변경되었습니다. 저장된 결과를 확인하세요.`);
+      }
+      pendingTargetIds = targetIds;
       onProgress({ stage: "collecting", message: `${label} · ${pageNo}페이지 ${unique.length}개 확인`,
         currentPage: pageNo, pageRange: { ...pageRange, pageEnd: Math.max(pageRange.pageEnd, listing.lastPage) },
         collectedProductCount: products.length + unique.length });
       const available = unique.filter(product => !product.isSoldOut);
-      const popup = await collectCheonyuPopupStock(page, pageNo, { ...config, listUrl: url }, available, signal);
+      const popup = await collectCheonyuPopupStock(page, pageNo, { ...listConfig, listUrl: url }, available, signal);
       const rows = createCheonyuPopupInventoryItems({ products: unique, popupOptionRows: popup.popupOptionRows,
         directProductIds: popup.popupDirectProductIds, config });
+      if (popular) {
+        const order = new Map(targetIds.map((id, index) => [id, index]));
+        rows.sort((left, right) => order.get(left.productId) - order.get(right.productId));
+      }
       return { listing, signature, unique, popup, rows };
     });
     const confirmed = new Set(rows.map(row => String(row.productId)));
     const unavailable = new Set((popup.unavailableProductIds || []).map(String));
     const missing = unique.filter(product => !confirmed.has(String(product.productId)) &&
       !product.isSoldOut && !unavailable.has(String(product.productId)));
-    Object.assign(pageRange, { pageEnd: Math.max(pageRange.pageEnd, listing.lastPage),
-      collectedLastPage: pageNo, collectedPageCount: pageNo });
+    const complete = missing.length === 0;
+    pageRange.pageEnd = Math.max(pageRange.pageEnd, listing.lastPage);
+    if (!popular || complete) {
+      Object.assign(pageRange, { collectedLastPage: pageNo, collectedPageCount: pageNo });
+    }
+    if (complete && products.length + unique.length >= limit) {
+      Object.assign(pageRange, { pageEnd: pageNo, stopReason: "limit-reached" });
+    }
     const checkpointRange = { ...pageRange, sourceMonth: null, sourcePage: pageNo, sourceUrl: url };
     throwIfAborted(connection.signal);
     await onCycleArchive?.({ cycleNo: pageNo, pageRange: checkpointRange,
+      completedPages: popular ? (complete ? [pageNo] : []) : undefined,
       products: unique.filter(product => !missing.includes(product)), inventoryItems: rows });
     if (missing.length) throw new Error(`팝업에서 ${missing.length}개 상품의 재고를 확인하지 못했습니다 (${missing.map(p => p.productId).join(", ")}). 확인한 재고는 저장했습니다.`);
     signatures.add(signature);
@@ -146,7 +182,8 @@ async function collectBestInventory(connection, config, { label, onProgress, onC
   const elapsedMs = performance.now() - startedAt;
   return { products, inventoryItems, detailItems: [], popupOptionItems, productSummaries: [],
     summary: { mall: config.mall, collectionKind: config.collectionKind, collectionMode: config.collectionMode,
-      anonymousCollection: false, inventoryBest: config.inventoryBest, months: [], pageRange,
+      anonymousCollection: false, inventoryBest: config.inventoryBest, inventoryProductLimit: config.inventoryProductLimit,
+      months: [], pageRange,
       collectedProductCount: products.length, targetProductCount: products.length,
       detailTargetCount: 0, detailCandidateCount: 0, detailItemCount: 0, productSummaryCount: 0,
       elapsedMs, elapsedText: formatMs(elapsedMs) } };
@@ -157,7 +194,8 @@ async function runCheonyuLifecycle(config, { browserType = chromium, signal, onP
   if (!["inventory", "newProducts", "changes"].includes(config.collectionKind)) throw new Error("실행할 수 없는 신규 수집 분류입니다.");
   const inventory = config.collectionKind === "inventory";
   const loggedInCollection = config.collectionKind !== "newProducts";
-  const label = inventory ? `재고 파악 · ${BEST_COLLECTIONS[config.inventoryBest]?.label}` : config.collectionKind === "changes" ? "상품 변동 확인" : "새 제품 수집";
+  const inventoryLabel = config.inventoryBest === "popular" ? "인기상품" : BEST_COLLECTIONS[config.inventoryBest]?.label;
+  const label = inventory ? `재고 파악 · ${inventoryLabel}` : config.collectionKind === "changes" ? "상품 변동 확인" : "새 제품 수집";
   const startedAt = performance.now();
   throwIfAborted(signal);
   const archive = loggedInCollection ? null : await readProductArchive();

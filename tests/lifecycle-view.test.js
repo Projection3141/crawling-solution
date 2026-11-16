@@ -3,28 +3,26 @@ process.env.PLAYWRIGHT_BROWSERS_PATH ||= "0";
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs/promises");
-const http = require("node:http");
 const path = require("node:path");
 const { chromium } = require("playwright");
 const { getPublicDefaults } = require("../src/config");
 
 test("new collection UI shares execution status, cancellation and repeat scheduling", async t => {
   const publicRoot = path.resolve(__dirname, "../public");
-  const server = http.createServer(async (request, response) => {
-    const pathname = new URL(request.url, "http://localhost").pathname;
-    const file = path.resolve(publicRoot, `.${pathname === "/" ? "/index.html" : pathname}`);
-    if (!file.startsWith(publicRoot + path.sep)) return response.writeHead(404).end();
-    try {
-      response.setHeader("Content-Type", ({ ".html": "text/html; charset=utf-8", ".js": "text/javascript", ".css": "text/css" })[path.extname(file)] || "application/octet-stream");
-      response.end(await fs.readFile(file));
-    } catch { response.writeHead(404).end(); }
-  });
-  t.after(() => server.close());
-  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  const origin = "https://collector.test";
   const browser = await chromium.launch({ headless: true });
   t.after(() => browser.close());
   const page = await browser.newPage({ viewport: { width: 1440, height: 1080 } });
   page.setDefaultTimeout(8000);
+  await page.route(`${origin}/**`, async route => {
+    const pathname = new URL(route.request().url()).pathname;
+    const file = path.resolve(publicRoot, `.${pathname === "/" ? "/index.html" : pathname}`);
+    if (!file.startsWith(publicRoot + path.sep)) return route.fulfill({ status: 404 });
+    const contentType = ({ ".html": "text/html; charset=utf-8", ".js": "text/javascript", ".css": "text/css" })[path.extname(file)];
+    try {
+      await route.fulfill({ path: file, contentType });
+    } catch { await route.fulfill({ status: 404 }); }
+  });
   const errors = [];
   page.on("pageerror", error => errors.push(error.message));
   await page.addInitScript(defaults => {
@@ -69,7 +67,7 @@ test("new collection UI shares execution status, cancellation and repeat schedul
       cancel: async id => { window.fixtureRuns.find(run => run.id === id).status = "canceled"; return state(); },
     };
   }, getPublicDefaults({}, "fixture-output"));
-  await page.goto(`http://127.0.0.1:${server.address().port}`);
+  await page.goto(origin);
   await page.waitForFunction(() => document.querySelector("#appBadge").textContent.includes("fixture") || document.querySelector("#appBadge").textContent.includes("실패"));
   assert.match(await page.locator("#appBadge").innerText(), /fixture/, await page.locator("#errorMessage").innerText());
   const menu = page.locator('[data-view="lifecycle-collection"]');
@@ -78,7 +76,7 @@ test("new collection UI shares execution status, cancellation and repeat schedul
   assert.equal(await page.locator("#lifecycleCollectionView").isVisible(), true);
   assert.deepEqual(await page.locator("#lifecycleKind option").allTextContents(), ["재고 파악", "새 제품 수집", "상품 변동 확인"]);
   assert.deepEqual(await page.locator("#lifecycleChange option").allTextContents(), ["품절", "재입고 (최근 30일)", "재입고 (최근 90일)"]);
-  assert.deepEqual(await page.locator("#lifecycleBest option").allTextContents(), ["주목받는 베스트", "문구점 베스트", "과자 베스트"]);
+  assert.deepEqual(await page.locator("#lifecycleBest option").allTextContents(), ["주목받는 베스트", "문구점 베스트", "과자 베스트", "인기상품"]);
   assert.equal(await page.locator("#lifecycleAccount").isEnabled(), true);
   await page.locator("#lifecycleKind").selectOption("newProducts");
   assert.equal(await page.locator("#lifecycleAccount").isEnabled(), true);
@@ -207,6 +205,7 @@ test("new collection UI shares execution status, cancellation and repeat schedul
   const inventory = await page.evaluate(() => window.fixtureInputs.at(-1));
   assert.equal(inventory.collectionKind, "inventory");
   assert.equal(inventory.inventoryBest, "snack");
+  assert.equal(Object.hasOwn(inventory, "inventoryProductLimit"), false);
   assert.equal(Object.hasOwn(inventory, "longTermDays"), false);
   assert.equal(inventory.collectionMode, "general");
   assert.equal(inventory.accountId, "fixture-member");
@@ -214,10 +213,34 @@ test("new collection UI shares execution status, cancellation and repeat schedul
   assert.match(await page.locator("#runList").innerText(), /재고 파악 · 과자 베스트/);
   await page.getByRole("button", { name: "이 실행 취소" }).click();
   await menu.click();
+
+  await page.locator("#lifecycleBest").selectOption("popular");
+  const productLimit = page.getByRole("spinbutton", { name: "수집 범위" });
+  assert.equal(await productLimit.isVisible(), true);
+  assert.match(await page.locator("#lifecycleKindHelp").innerText(), /로그인 필요.*인기상품순/);
+  assert.equal(await productLimit.evaluate(input => input.validity.valueMissing), true);
+  await productLimit.fill("0");
+  assert.equal(await productLimit.evaluate(input => input.validity.rangeUnderflow), true);
+  await page.locator("#lifecycleSubmit").click();
+  assert.equal(await page.evaluate(() => window.fixtureInputs.length), 4);
+  await productLimit.fill("125");
+  await page.locator("#lifecycleSubmit").click();
+  await page.locator("#runsView.active").waitFor();
+  const popular = await page.evaluate(() => window.fixtureInputs.at(-1));
+  assert.equal(popular.collectionKind, "inventory");
+  assert.equal(popular.inventoryBest, "popular");
+  assert.equal(popular.inventoryProductLimit, 125);
+  assert.equal(popular.accountId, "fixture-member");
+  assert.equal(popular.proxyProfileId, "dataimpulse");
+  assert.match(await page.locator("#runList").innerText(), /재고 파악 · 인기상품/);
+  await page.getByRole("button", { name: "이 실행 취소" }).click();
+  await menu.click();
+
   await page.locator("#lifecycleKind").selectOption("changes");
   assert.equal(await page.locator("#lifecycleAccount").isEnabled(), true);
   assert.equal(await page.locator("#lifecycleChangeField").isVisible(), true);
   assert.equal(await page.locator("#lifecycleBestField").isVisible(), false);
+  assert.equal(await page.locator("#lifecycleProductLimit").isDisabled(), true);
   assert.equal(await page.locator("#lifecycleOpenAi").isDisabled(), true);
   for (const [changeType, label] of [["soldOut", "품절"], ["restock30", "재입고 30일"], ["restock90", "재입고 90일"]]) {
     await page.locator("#lifecycleChange").selectOption(changeType);
@@ -237,7 +260,7 @@ test("new collection UI shares execution status, cancellation and repeat schedul
     await page.getByRole("button", { name: "이 실행 취소" }).click();
     await menu.click();
   }
-  assert.equal(await page.evaluate(() => window.fixtureInputs.length), 7);
+  assert.equal(await page.evaluate(() => window.fixtureInputs.length), 8);
   assert.deepEqual(errors, []);
   await page.locator('[data-view="settings"]').click();
   await page.locator("#openProxyManagerButton").click();

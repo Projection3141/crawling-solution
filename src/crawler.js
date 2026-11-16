@@ -312,6 +312,7 @@ async function runCollection(
       inventoryItems = [],
       coverage = null,
       pageRange = null,
+      completedPages,
     } = {}) => {
       throwIfAborted(signal);
       products = collectedData(products);
@@ -371,7 +372,7 @@ async function runCollection(
         if (productId) cycleArchivedProducts.set(productId, product);
       }
       await writeJsonAtomically(files.resultJson, Array.from(cycleArchivedProducts.values()));
-      for (const pageNo of getCompletedCyclePages(products, pageRange)) generalSavedPages.add(pageNo);
+      for (const pageNo of completedPages ?? getCompletedCyclePages(products, pageRange)) generalSavedPages.add(pageNo);
       const savedPages = Array.from(generalSavedPages).sort((a, b) => a - b);
       const pageStart = Number(pageRange?.pageStart) || Number(config.pageStart) || 1;
       const pageEnd = Number(pageRange?.pageEnd) || Number(config.pageEnd) || savedPages.at(-1) || pageStart;

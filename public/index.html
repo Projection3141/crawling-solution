@@ -324,7 +324,7 @@
                   <h2>새 수집(신규)</h2>
                 </div>
               </div>
-              <p class="env-hint">베스트 재고 파악, 이번 달·지난달 새 제품 수집, 품절·재입고 확인을 실행합니다.</p>
+              <p class="env-hint">재고 파악, 이번 달·지난달 새 제품 수집, 품절·재입고 확인을 실행합니다.</p>
               <form id="lifecycleForm" class="collector-form">
                 <div class="form-grid">
                   <label class="field"><span>수집 분류</span>
@@ -348,14 +348,17 @@
                       <option value="attention">주목받는 베스트</option>
                       <option value="stationery">문구점 베스트</option>
                       <option value="snack">과자 베스트</option>
-                    </select><small>선택한 베스트 목록의 전체 상품·옵션 재고를 팝업으로 확인합니다.</small></label>
+                      <option value="popular">인기상품</option>
+                    </select><small id="lifecycleBestHelp">선택한 베스트 목록의 전체 상품·옵션 재고를 팝업으로 확인합니다.</small></label>
                   <label id="lifecycleChangeField" class="field" hidden><span>상품 변동 세부항목</span><select
                       id="lifecycleChange">
                       <option value="soldOut">품절</option>
                       <option value="restock30">재입고 (최근 30일)</option>
                       <option value="restock90">재입고 (최근 90일)</option>
                     </select><small id="lifecycleChangeHelp"></small></label>
-                  <div class="field"><span>수집 범위</span>
+                  <div class="field"><span id="lifecycleScopeLabel">수집 범위</span>
+                    <input id="lifecycleProductLimit" type="number" min="1" max="9007199254740991" step="1"
+                      aria-labelledby="lifecycleScopeLabel" aria-describedby="lifecycleScope" required hidden disabled />
                     <p id="lifecycleScope" class="form-note"></p>
                   </div>
                   <label class="field"><span>수집 브라우저 표시</span><select id="lifecycleBrowser">
