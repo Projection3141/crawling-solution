@@ -5,9 +5,9 @@ const path = require("node:path");
 const vm = require("node:vm");
 const { test } = require("node:test");
 const { createCredentialStore } = require("../electron/credential-store");
-const { normalizeProxyCredentials } = require("../src/config");
-const { resolveRunConfig } = require("../src/config");
+const { normalizeProxyCredentials, resolveRunConfig, toSafeConfig, getPublicDefaults } = require("../src/config");
 const { createHash } = require("node:crypto");
+const { requireProxy } = require("../src/utils/required-proxy");
 
 function fixture(t) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "proxy-rotation-selection-"));
@@ -26,7 +26,7 @@ function fixture(t) {
 }
 
 function extractFunctions(source, names, sandbox) {
-  const context = vm.createContext(sandbox);
+  const context = vm.createContext({ requireProxy, ...sandbox });
   for (const name of names) {
     const match = source.match(new RegExp(`^(?:async )?function ${name}\\([^]*?^\\}`, "m"));
     assert.ok(match, `${name} exists`);
@@ -41,29 +41,42 @@ test("new collections share provider profiles while account and static connectio
     const activeRuns = new Map();
     const configs = [];
     let sequence = 0;
+    let surplusReads = 0;
+    const surplusSnapshot = Promise.resolve(new Map());
     const proxyInput = { cheonyuProxyProvider: provider,
       cheonyuProxyServer: provider === "decodo" ? "http://gate.decodo.com:7000" : "http://gw.dataimpulse.com:823",
       cheonyuProxyUsername: "fixture", cheonyuProxyPassword: "fixture-secret" };
     const context = extractFunctions(source, [
       "createAccountLockKey", "createCollectionAccountKey", "lockCollectionAccount",
-      "findActiveRunByAccountKey", "createProxySlotLockKey", "findActiveRunByProxySlotKey", "startCollection",
+      "findActiveRunByAccountKey", "createProxySlotLockKey", "findActiveRunByProxySlotKey", "createPublicRunRequest",
+      "normalizeRunInput", "prepareCollection", "assertCollectionAvailable", "launchCollection", "startCollection", "startCollectionBatch",
     ], {
       createHash, resolveRunConfig, activeRuns, runStates: new Map(),
       collectionAccountLocks: new Map(), cartAccountLocks: new Map(), activeCartUpload: null,
-      normalizeRunInput: input => input,
+      readPopularSurplus: () => { surplusReads++; return surplusSnapshot; },
       resolveProxyProfileInput: () => proxyInput,
-      selectedOutputRoot: "fixture-output", getDefaultOutputRoot: () => "fixture-output", process: { env: {} },
+      selectedOutputRoot: "fixture-output", getDefaultOutputRoot: () => "fixture-output",
+      process: { env: { ACCOUNT_ID: "old-env-member", ACCOUNT_PW: "old-env-secret" } },
       formatAccountLabel: () => "fixture account", formatProxySlotLockLabel: () => "fixture proxy",
       createRunId: () => `run-${++sequence}`, AbortController,
-      createPublicRunRequest: config => ({ collectionKind: config.collectionKind }),
       createPublicFileState: () => ({}), emitState() {}, cloneForRenderer: value => value,
       executeCollection: async (_run, config) => { configs.push(config); },
     });
-    const input = { mall: "cheonyu", proxyProfileId: "shared-profile", pageStart: 1, pageEnd: 1 };
+    const input = { mall: "cheonyu", proxyProfileId: "shared-profile", pageStart: 1, pageEnd: 1,
+      localCredentialId: "registered-choice", accountId: "registered-member", accountPw: "fixture" };
+    for (const collectionKind of ["", "initial", "longTerm", "shortTerm", "inventory", "newProducts", "changes"]) {
+      for (const missing of [{ localCredentialId: "" }, { accountId: "" }, { accountPw: "" }]) {
+        assert.throws(() => context.startCollection({ ...input, collectionKind, ...missing }), /등록.*계정/);
+      }
+    }
+    assert.equal(activeRuns.size, 0, "unselected accounts never launch even when an environment account exists");
+    assert.equal(configs.length, 0);
     context.startCollection({ ...input, collectionKind: "initial" });
     context.startCollection({ ...input, collectionKind: "longTerm" });
     assert.equal(activeRuns.size, 2, `${provider}: rotating public runs share a gateway`);
-    context.startCollection({ ...input, collectionKind: "inventory", accountId: "member-a", accountPw: "fixture" });
+    const best = context.startCollection({ ...input, collectionKind: "inventory", accountId: "member-a", accountPw: "fixture",
+      excludePreviousSurplusStock: true });
+    assert.equal(best.request.excludePreviousSurplusStock, false);
     context.startCollection({ ...input, collectionKind: "shortTerm", accountId: "member-b", accountPw: "fixture" });
     assert.equal(activeRuns.size, 4, `${provider}: independent member sessions start concurrently`);
     const sessions = Array.from(activeRuns.values()).slice(2);
@@ -76,7 +89,97 @@ test("new collections share provider profiles while account and static connectio
     assert.ok(context.createProxySlotLockKey(staticConfig));
     assert.equal(context.createProxySlotLockKey(staticConfig), context.createProxySlotLockKey({ ...staticConfig, proxyProfileId: "duplicate-profile" }));
     assert.ok(context.createProxySlotLockKey({ ...configs[0], collectionKind: "", anonymousCollection: false }), "legacy connections retain their lock");
+
+    const shards = accountIds => accountIds.map((accountId, index) => ({
+      ...input, collectionKind: "inventory", inventoryBest: "popular", inventoryProductOffset: index * 500,
+      inventoryProductLimit: 500, accountId, accountPw: "fixture", localCredentialId: `credential-${index}`,
+    }));
+    assert.throws(() => context.startCollectionBatch(shards(["popular-a"]).map(input =>
+      ({ ...input, inventoryProductLimit: 150 }))), /100개 단위/);
+    assert.throws(() => context.startCollection({ ...shards(["popular-a"])[0], inventoryProductLimit: 99 }), /100개 단위/);
+    assert.throws(() => context.startCollectionBatch(shards(["popular-a", "member-a"])));
+    assert.throws(() => context.startCollectionBatch(shards(["popular-b", "popular-b"])));
+    assert.throws(() => context.startCollectionBatch(shards(["popular-a", "popular-b"]).map((input, index) =>
+      ({ ...input, excludePreviousSurplusStock: index === 0 }))), /같은 재고 여유상품 제외 설정/);
+    assert.equal(surplusReads, 0, "the snapshot is read only after batch validation");
+    assert.equal(activeRuns.size, 4, "preflight failures must leave all other jobs alone");
+    assert.equal(configs.length, 4, "preflight failures must not launch an earlier shard");
+
+    const runs = context.startCollectionBatch(shards(["popular-a", "popular-b", "popular-c", "popular-d"]));
+    assert.deepEqual(Array.from(runs, run => [run.request.inventoryProductOffset, run.request.inventoryProductLimit]),
+      [[0, 500], [500, 500], [1000, 500], [1500, 500]]);
+    assert.deepEqual(configs.slice(4).map(config => config.accountId), ["popular-a", "popular-b", "popular-c", "popular-d"]);
+    assert.ok(runs.every(run => run.request.excludePreviousSurplusStock === false));
+    assert.equal(surplusReads, 0);
+    assert.equal(activeRuns.size, 8);
+    assert.equal(new Set(Array.from(runs, run => activeRuns.get(run.id).proxySlotKey)).size, 4);
+
+    const changes = ["reference", "secondary"].map(accountId => ({ ...input, collectionKind: "changes",
+      changeType: "restock90", accountId, accountName: accountId, accountPw: "fixture" }));
+    assert.throws(() => context.startCollectionBatch([changes[0], { ...changes[1], changeType: "soldOut" }]), /같은 수집 유형/);
+    assert.throws(() => context.startCollectionBatch([changes[0], { ...changes[1], accountId: "member-a" }]), /이미 수집/);
+    assert.equal(activeRuns.size, 8);
+    const [group] = context.startCollectionBatch(changes);
+    const active = activeRuns.get(group.id);
+    assert.equal(activeRuns.size, 9, "one product-change run owns both account sessions");
+    assert.deepEqual(Array.from(group.request.workerAccounts), ["reference", "secondary"]);
+    assert.deepEqual(Array.from(active.workers, worker => worker.config.accountId), ["reference", "secondary"]);
+    assert.equal(new Set(Array.from(active.workers, worker => worker.proxySlotKey)).size, 2);
+    assert.equal(context.findActiveRunByProxySlotKey(active.workers[1].proxySlotKey), active);
+    assert.throws(() => context.startCollection(changes[1]), /이미 수집/);
+
+    const surplusRuns = context.startCollectionBatch(shards(["surplus-a", "surplus-b"]).map(input =>
+      ({ ...input, excludePreviousSurplusStock: true })));
+    assert.equal(surplusReads, 1);
+    assert.ok(surplusRuns.every(run => run.request.excludePreviousSurplusStock === true));
+    assert.ok(surplusRuns.every(run => activeRuns.get(run.id).popularSurplusSnapshot === surplusSnapshot));
+    assert.ok(configs.slice(-2).every(config => toSafeConfig(config).excludePreviousSurplusStock === true));
   }
+});
+
+test("collection credentials never fall back to the environment or mix with it", () => {
+  const env = { ACCOUNT_ID: "env-member", ACCOUNT_PW: "env-secret" };
+  const proxyInput = { cheonyuProxyServer: "http://gate.decodo.com:7000",
+    cheonyuProxyUsername: "fixture", cheonyuProxyPassword: "fixture-secret" };
+  for (const mall of ["cheonyu", "ccdome"]) {
+    for (const collectionMode of ["general", "detail"]) {
+      for (const partial of [{}, { accountId: "chosen-member" }, { accountPw: "chosen-secret" }]) {
+        assert.throws(() => resolveRunConfig({ mall, collectionMode, pageEnd: 1, ...proxyInput, ...partial }, env), /등록/);
+      }
+    }
+  }
+  for (const collectionKind of ["shortTerm", "inventory", "changes"]) {
+    assert.throws(() => resolveRunConfig({ mall: "cheonyu", collectionKind, ...proxyInput }, env), /등록/);
+  }
+  const anonymous = resolveRunConfig({ mall: "cheonyu", collectionKind: "newProducts", ...proxyInput }, env);
+  assert.equal(anonymous.accountId, "");
+  assert.equal(anonymous.accountPw, "");
+  assert.equal(anonymous.newProductOptionAccount, false, "an environment account never triggers an option login");
+  const chosen = resolveRunConfig({ mall: "cheonyu", ...proxyInput,
+    accountId: "chosen-member", accountPw: "chosen-secret", localCredentialId: "registered-choice" }, env);
+  assert.equal(chosen.accountId, "chosen-member");
+  assert.equal(chosen.accountPw, "chosen-secret");
+  assert.equal(chosen.localCredentialId, "registered-choice");
+  assert.equal(Object.hasOwn(getPublicDefaults(env).envDefaults, "hasAccountId"), false);
+  assert.equal(Object.hasOwn(getPublicDefaults(env).envDefaults, "hasAccountPw"), false);
+});
+
+test("cart preparation requires a registered account before creating a run config", async () => {
+  const source = fs.readFileSync(path.join(__dirname, "../electron/main.js"), "utf8");
+  let resolutions = 0;
+  const context = extractFunctions(source, ["createCartRunConfig"], {
+    resolveRunConfig: input => { resolutions++; return input; }, selectedOutputRoot: "fixture-output",
+    getDefaultOutputRoot: () => "fixture-output", process: { env: { ACCOUNT_ID: "env-member", ACCOUNT_PW: "env-secret" } },
+  });
+  for (const mall of ["cheonyu", "ccdome"]) {
+    assert.throws(() => context.createCartRunConfig(mall, { accountId: "member", accountPw: "secret" }, {}), /등록.*계정/);
+  }
+  assert.equal(resolutions, 0);
+  assert.equal(context.createCartRunConfig("cheonyu", { accountId: "member", accountPw: "secret", localCredentialId: "registered" }, {}).accountId, "member");
+  const batch = extractFunctions(source, ["uploadCartItems"], {
+    activeCartUpload: null, AbortController, resolveProxyProfileInput: () => ({}),
+  });
+  await assert.rejects(batch.uploadCartItems({}), /등록.*계정/);
 });
 
 test("legacy proxy remains enabled without rewriting saved credentials", (t) => {
@@ -88,6 +191,45 @@ test("legacy proxy remains enabled without rewriting saved credentials", (t) => 
   assert.equal(store.getProxies()[0].includeInRotation, true);
   assert.equal(store.getSummary().proxies[0].includeInRotation, true);
   assert.equal(fs.readFileSync(store.filePath, "utf8"), data);
+});
+
+test("every Cheonyu collection rejects absent or damaged proxy settings without using environment fallback", () => {
+  const base = { mall: "cheonyu", accountId: "fixture", accountPw: "fixture" };
+  const env = { CHEONYU_PROXY_1_SERVER: "http://127.0.0.1:8000", CHEONYU_PROXY_1_USERNAME: "env-user", CHEONYU_PROXY_1_PASSWORD: "env-secret" };
+  for (const missing of [{}, { cheonyuProxyProfileId: "damaged" }, { cheonyuProxyProfileId: "damaged", cheonyuProxyServer: " " },
+    { cheonyuProxyUsername: "fixture" }, { cheonyuProxyServer: "file:///proxy" }, { cheonyuProxyServer: "socks5:///" }]) {
+    assert.throws(() => resolveRunConfig({ ...base, ...missing }, env), /프록시/);
+  }
+  const input = { ...base, cheonyuProxyServer: "http://127.0.0.1:8000" };
+  assert.equal(resolveRunConfig(input, env).proxy.server, "http://127.0.0.1:8000");
+  for (const broken of [null, {}, { server: " " }, { server: "file:///proxy" }]) {
+    assert.throws(() => resolveRunConfig({ ...input, cheonyuProxyRotation: [{ server: "http://127.0.0.1:8001" }, broken] }, env), /프록시/);
+  }
+  const ccdome = resolveRunConfig({ ...base, mall: "ccdome" }, env);
+  assert.equal(ccdome.proxy, undefined, "other malls retain their existing connection policy");
+});
+
+test("direct Cheonyu collection and cart entry points reject missing proxies before any browser launches", async () => {
+  const { runCheonyu } = require("../src/malls/cheonyu");
+  const { runCheonyuPublic } = require("../src/malls/cheonyu/public-collection");
+  const { runCheonyuLifecycle } = require("../src/malls/cheonyu/lifecycle-collection");
+  const { runCheonyuCartUpload } = require("../src/cart-uploader");
+  const { createLifecycleConnection } = require("../src/malls/cheonyu/lifecycle-connection");
+  let launches = 0;
+  const options = { browserType: { launch: async () => { launches++; throw new Error("must not launch"); } } };
+  for (const proxy of [undefined, {}, { server: " " }, { server: "file:///proxy" },
+    { server: "http://127.0.0.1:8000", username: "fixture" }]) {
+    const config = { mall: "cheonyu", collectionKind: "inventory", proxy };
+    await assert.rejects(runCheonyu(config, options), /프록시/);
+    await assert.rejects(runCheonyuPublic(config, options), /프록시/);
+    await assert.rejects(runCheonyuLifecycle(config, options), /프록시/);
+    await assert.rejects(runCheonyuCartUpload(config, [], options), /프록시/);
+    assert.throws(() => createLifecycleConnection({}, config, {}), /프록시/);
+  }
+  const config = { mall: "cheonyu", collectionKind: "changes", proxy: { server: "http://127.0.0.1:8000" } };
+  await assert.rejects(runCheonyu({ ...config, proxyRotation: [{ proxy: {} }] }, options), /프록시/);
+  await assert.rejects(runCheonyuLifecycle(config, { ...options, workerConfigs: [config, { proxy: {} }] }), /프록시/);
+  assert.equal(launches, 0);
 });
 
 test("rotation exclusion persists while blank-password edits retain the existing password", (t) => {

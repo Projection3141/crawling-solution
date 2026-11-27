@@ -26,7 +26,7 @@ const products = [
 ];
 
 function fixture({ rows = [baselineRow], onSubmit, popupRows = options, barcode = "8801234567890", targets = products,
-  preflight, quantity = 1, cartOptionText = "A/B", cartQuantity = 1 } = {}) {
+  preflight, quantity = 1, cartOptionText = "A/B", cartQuantity = 1, excludedProducts = [] } = {}) {
   let cart = rows.map(row => ({ ...row }));
   let submissions = 0;
   const deletes = [];
@@ -50,11 +50,16 @@ function fixture({ rows = [baselineRow], onSubmit, popupRows = options, barcode 
   const site = {
     parseLoginState: () => ({ loggedIn: true }),
     async addProductsFromListPagesToCart(_page, requested, settings) {
-      assert.deepEqual(Array.from(requested, product => product.productId), ["66"]);
+      const excludedIds = excludedProducts.map(item => item.productId);
+      const expectedIds = [...new Set(["66", ...excludedIds])];
+      assert.deepEqual(Array.from(requested, product => product.productId), expectedIds);
       assert.equal(requested[0].page, 2);
       assert.equal(settings.listUrl, listUrl);
       assert.equal(settings.optionCartQty, 1);
       assert.equal(settings.anonymousCollection, false);
+      const bulkResult = { excludedProductIds: excludedIds, excludedProducts,
+        popupOptionRows: excludedIds.includes("66") ? [] : popupRows };
+      if (excludedIds.includes("66")) return { pageResults: [{ bulkResult }] };
       assert.equal(await post("inIDX=66&inCount=1"), true);
       if (preflight) {
         assert.equal(await post(preflight), false);
@@ -62,14 +67,14 @@ function fixture({ rows = [baselineRow], onSubmit, popupRows = options, barcode 
       }
       const excluded = await settings.onCartSubmission(["66"], popupRows.filter(row => row.selectedForCart), popupRows);
       if (excluded.includes("66")) {
-        return { pageResults: [{ bulkResult: { excludedProductIds: [], popupOptionRows: popupRows } }] };
+        return { pageResults: [{ bulkResult }] };
       }
       if (!await post(`stepCode=6&cartCode=&addStr=group66@@101,${quantity}`)) throw new Error("request aborted");
       submissions++;
       cart.push({ cartCheckId: `added-${submissions}`, productId: "66",
         requestedQty: cartQuantity, optionText: cartOptionText, barcode });
       await onSubmit?.(submissions, cart);
-      return { pageResults: [{ bulkResult: { excludedProductIds: [], popupOptionRows: popupRows } }] };
+      return { pageResults: [{ bulkResult }] };
     },
   };
   const cartUtils = {
@@ -100,6 +105,85 @@ test("collects the verified option barcode and preserves unrelated existing cart
   assert.deepEqual(f.deletes, ["added-1"]);
   assert.deepEqual(f.cart, [baselineRow]);
   assert.equal(f.read.hasPendingCart(), false);
+});
+
+test("a disabled product is deferred while verified products retain barcodes and cart cleanup", async () => {
+  const excluded = { productId: "88", reasonCode: "LIST_CONTROLS_DISABLED", reason: "상품 체크박스 또는 수량 입력 비활성화" };
+  const f = fixture({ excludedProducts: [excluded], targets: [...products,
+    { productId: "88", hasOptionHint: true, detailOptions: [{ optionId: "201", optionName: "선택 불가" }] }] });
+  const result = await f.read({});
+  assert.equal(result.optionReviewItems.length, 1);
+  assert.equal(result.optionReviewItems[0].productId, "88");
+  assert.deepEqual(JSON.parse(JSON.stringify(result.optionReviewItems[0].reasons)), [
+    { code: excluded.reasonCode, message: excluded.reason },
+  ]);
+  assert.ok(result.inventoryItems.every(row => row.productId === "66"));
+  assert.equal(result.inventoryItems.find(row => row.optionId === "101").barcode, "8801234567890");
+  assert.equal(result.popupOptionItems.some(row => row.productId === "88"), false);
+  assert.equal(f.submissions, 1);
+  assert.deepEqual(f.cart, [baselineRow]);
+  assert.deepEqual(f.deletes, ["added-1"]);
+  assert.equal(f.read.hasPendingCart(), false);
+});
+
+test("a page of only excluded options returns pending items without writing cart rows", async () => {
+  for (const reason of [
+    { reasonCode: "LIST_CONTROLS_DISABLED", reason: "상품 체크박스 또는 수량 입력 비활성화" },
+    {},
+  ]) {
+    const f = fixture({ excludedProducts: [{ productId: "66", ...reason }] });
+    const result = await f.read({});
+    assert.equal(result.inventoryItems.length, 0);
+    assert.equal(result.popupOptionItems.length, 0);
+    assert.equal(result.optionReviewItems.length, 1);
+    assert.equal(result.optionReviewItems[0].reasons[0].code, reason.reasonCode || "OPTION_POPUP_UNAVAILABLE");
+    assert.equal(f.submissions, 0);
+    assert.equal(f.read.hasPendingCart(), false);
+    assert.deepEqual(f.cart, [baselineRow]);
+    assert.deepEqual(f.deletes, []);
+  }
+});
+
+test("an explicitly single product does not inspect or mutate the account cart despite an option badge", async () => {
+  const f = fixture({ targets: [{ ...products[0], hasOptionHint: true,
+    detailOptionKind: "single", detailOptionReason: "EXPLICIT_NO_OPTION", detailOptions: "[]" }] });
+  const result = await f.read({});
+  assert.equal(result.inventoryItems.length, 0);
+  assert.equal(result.optionReviewItems.length, 0);
+  assert.equal(f.submissions, 0);
+  assert.deepEqual(f.deletes, []);
+  assert.deepEqual(f.cart, [baselineRow]);
+});
+
+test("an ambiguous detail confirmed as a default popup row keeps single stock and avoids option cart writes", async () => {
+  const f = fixture({ targets: [{ ...products[0], hasOptionHint: true,
+    detailOptionKind: "unknown", detailOptionReason: "UNNAMED_OPTION_ROW", detailOptions: "[]",
+    barcode: "8801234567890" }], popupRows: [{ ...options[0], hasOption: false, optionKind: "single",
+      optionId: "0", submitOptionId: "117600", optionText: "", rawOptionId: "117600" }] });
+  const result = await f.read({});
+  assert.deepEqual(Array.from(result.singleProductIds), ["66"]);
+  assert.equal(result.inventoryItems.length, 1);
+  assert.equal(result.inventoryItems[0].hasOption, false);
+  assert.equal(result.inventoryItems[0].maxStock, 5);
+  assert.equal(result.inventoryItems[0].barcode, "8801234567890");
+  assert.equal(result.optionReviewItems.length, 0);
+  assert.equal(f.submissions, 0);
+  assert.deepEqual(f.deletes, []);
+  assert.deepEqual(f.cart, [baselineRow]);
+});
+
+test("a mixed ambiguous detail retains real option evidence when the popup claims no option", async () => {
+  const f = fixture({ targets: [{ ...products[0], hasOptionHint: true,
+    detailOptionKind: "unknown", detailOptionReason: "MIXED_DEFAULT_AND_OPTION" }],
+    popupRows: [{ ...options[0], hasOption: false, optionKind: "single", optionId: "0",
+      submitOptionId: "117600", optionText: "", rawOptionId: "117600" }] });
+  const result = await f.read({});
+  assert.equal(result.singleProductIds.length, 0);
+  assert.equal(result.inventoryItems.length, 0);
+  assert.equal(result.optionReviewItems.length, 1);
+  assert.equal(result.optionReviewItems[0].reasons[0].code, "OPTION_CLASSIFICATION_AMBIGUOUS");
+  assert.equal(f.submissions, 0);
+  assert.deepEqual(f.cart, [baselineRow]);
 });
 
 test("matches distinct detail, popup, and cart labels using the detail stock note", async () => {

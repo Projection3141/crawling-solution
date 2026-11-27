@@ -7,6 +7,32 @@ const { isIP } = require("node:net");
 const { normalizeProxyCredentials, resolveUserAgent } = require("../src/config");
 const { getLightweightLaunchArgs } = require("../src/utils/browser");
 const { createSanitizer } = require("../src/utils/collection-diagnostics");
+const { requireProxyForUrl, isCheonyuUrl } = require("../src/utils/required-proxy");
+
+async function blockDirectCheonyu(context, onBlocked) {
+  context.on("request", request => { if (isCheonyuUrl(request.url())) onBlocked(); });
+  await context.route("**/*", async route => {
+    if (isCheonyuUrl(route.request().url())) {
+      onBlocked();
+      await route.abort("blockedbyclient");
+    } else await route.continue();
+  });
+  const pending = new WeakMap();
+  const hosts = ["cheonyu.com", "*.cheonyu.com", "cheonyu.com.", "*.cheonyu.com."];
+  const urls = hosts.flatMap(host => [`*://${host}/*`, `*://${host}:*/*`]);
+  const configure = page => {
+    if (!pending.has(page)) pending.set(page, (async () => {
+      const session = await context.newCDPSession(page);
+      await session.send("Network.enable");
+      // Extra request blocking; launch-time DNS rules also cover redirect destinations.
+      await session.send("Network.setBlockedURLs", { urls });
+      page.on("requestfailed", request => { if (isCheonyuUrl(request.url())) onBlocked(); });
+    })());
+    return pending.get(page);
+  };
+  context.on("page", page => { void configure(page).catch(() => { void page.close().catch(() => {}); }); });
+  return configure;
+}
 
 function normalizeTestUrl(value) {
   const raw = String(value || "").trim();
@@ -69,11 +95,12 @@ async function readResponseSummary(response, page) {
   return summary;
 }
 
-async function checkEgress(context, endpoint) {
+async function checkEgress(context, endpoint, configurePage = async () => {}) {
   let probe;
   try {
     return await within(async () => {
       probe = await context.newPage();
+      await configurePage(probe);
       const response = await probe.goto(endpoint, { waitUntil: "domcontentloaded", timeout: 10000 });
       if (response?.status() !== 200) throw new Error(`IP 확인 서버 HTTP ${response?.status() ?? "응답 없음"}`);
       const body = await probe.locator("body").innerText({ timeout: 1000 });
@@ -142,6 +169,7 @@ function createConnectionTester({
     const profile = profileId ? getProxy(profileId) : null;
     if (profileId && !profile) throw new Error("선택한 프록시를 찾을 수 없습니다.");
     const proxy = profile ? normalizeProxyCredentials(profile, "테스트 프록시") : undefined;
+    requireProxyForUrl(url, proxy, "천유 접속 테스트");
     const sanitize = createSanitizer([proxy?.username, proxy?.password]);
     const chromiumHeadless = input.browserMode === "chromium-headless";
     const showBrowser = !chromiumHeadless && input.showBrowser !== false;
@@ -152,6 +180,8 @@ function createConnectionTester({
     let context;
     let mainResponse;
     let statusCode = null;
+    let directCheonyuBlocked = false;
+    let configurePage = async () => {};
     let phase = "브라우저 준비";
     running = true;
     const result = {
@@ -165,7 +195,10 @@ function createConnectionTester({
       browser = await browserType.launch({
         headless: !showBrowser,
         ...(chromiumHeadless ? { channel: "chromium" } : {}),
-        args: getLightweightLaunchArgs({ showBrowser }),
+        args: [...getLightweightLaunchArgs({ showBrowser }), ...(!proxy ? [
+          "--no-proxy-server",
+          "--host-resolver-rules=MAP cheonyu.com ~NOTFOUND, MAP *.cheonyu.com ~NOTFOUND, MAP cheonyu.com. ~NOTFOUND, MAP *.cheonyu.com. ~NOTFOUND",
+        ] : [])],
         timeout: 30000,
       });
       const launchedBrowser = browser;
@@ -176,9 +209,12 @@ function createConnectionTester({
       context = await launchedBrowser.newContext({
         viewport: { width: 1440, height: 1000 }, userAgent,
         acceptDownloads: false,
+        ...(!proxy ? { serviceWorkers: "block" } : {}),
         ...(proxy ? { proxy } : {}),
       });
+      if (!proxy) configurePage = await blockDirectCheonyu(context, () => { directCheonyuBlocked = true; });
       page = await context.newPage();
+      await configurePage(page);
       page.on("dialog", (dialog) => { void dialog.dismiss().catch(() => {}); });
       page.on("response", (response) => {
         if (response.request().isNavigationRequest() && response.frame() === page.mainFrame()) {
@@ -221,8 +257,12 @@ function createConnectionTester({
       result.responseSummary = await readResponseSummary(mainResponse, page);
       // 대상 URL의 시간·결과와 별개로, 동일 브라우저 세션에서 딱 한 번만 확인한다.
       if (input.checkEgress === true && context && !disposed) {
-        Object.assign(result, await checkEgress(context, egressCheckUrl));
+        Object.assign(result, await checkEgress(context, egressCheckUrl, configurePage));
       }
+      if (directCheonyuBlocked) Object.assign(result, {
+        success: false, outcome: "proxy-required", failureLayer: "proxy-required", errorCode: "CHEONYU_PROXY_REQUIRED",
+        message: "프록시가 없어 천유로 향하는 직접 연결을 차단했습니다. 프록시를 선택한 뒤 다시 실행하세요.",
+      });
       // 성공·실패 모두 테스트 브라우저만 정리한다.
       if (!await closeTestBrowser()) {
         result.browserCloseWarning = "테스트 브라우저 종료를 확인하지 못했습니다. 남아 있는 테스트 창이 있으면 닫아 주세요.";

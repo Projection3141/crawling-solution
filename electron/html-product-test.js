@@ -10,6 +10,7 @@ const { createBackendProducts } = require('../src/utils/backend-product');
 const { normalizeProxyCredentials } = require('../src/config');
 const { getLightweightLaunchArgs, installLightweightNetworkPolicy } = require('../src/utils/browser');
 const { createSanitizer } = require('../src/utils/collection-diagnostics');
+const { requireProxy } = require('../src/utils/required-proxy');
 const comparisonBrowsers = new Set();
 
 async function closeComparisonBrowser(browser) {
@@ -37,12 +38,11 @@ function productUrl(value) {
 
 // curl의 압축 해제 전 본문 전송량을 사용한다. 인증은 인자 대신 표준입력으로 전달한다.
 async function requestHtml(url, { proxy, signal } = {}) {
+  requireProxy(proxy, '천유 HTML 테스트');
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'mall-html-test-'));
   const file = path.join(directory, 'response.bin');
   const quote = (value) => `"${String(value).replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
-  const config = proxy
-    ? `proxy = ${quote(proxy.server)}\nnoproxy = ""\n${proxy.username ? `proxy-user = ${quote(`${proxy.username}:${proxy.password}`)}\n` : ''}`
-    : 'noproxy = "*"\n';
+  const config = `proxy = ${quote(proxy.server)}\nnoproxy = ""\n${proxy.username ? `proxy-user = ${quote(`${proxy.username}:${proxy.password}`)}\n` : ''}`;
   try {
     const output = await new Promise((resolve, reject) => {
       let stdout = '', stderr = '';
@@ -128,7 +128,8 @@ async function findBaseline(directory, id) {
   return null;
 }
 
-async function browserSample(target, { proxy, showBrowser, signal }) {
+async function browserSample(target, { proxy, showBrowser, signal } = {}) {
+  requireProxy(proxy, '천유 HTML 브라우저 비교');
   for (const previous of comparisonBrowsers) if (!previous.isConnected()) comparisonBrowsers.delete(previous);
   if (comparisonBrowsers.size) throw new Error('이전 비교 브라우저의 종료가 확인되지 않았습니다. 남은 창을 닫은 후 다시 실행하세요.');
   const { chromium } = require('playwright');
@@ -178,6 +179,7 @@ function createHtmlProductTester({ getProxy, archiveDirectory, diagnosticDirecto
       const profile = input.proxyProfileId ? getProxy(String(input.proxyProfileId)) : null;
       if (input.proxyProfileId && !profile) throw new Error('선택한 프록시를 찾을 수 없습니다.');
       const proxy = profile ? normalizeProxyCredentials(profile, 'HTML 테스트 프록시') : undefined;
+      requireProxy(proxy, '천유 HTML 테스트');
       if (proxy && !proxy.server.startsWith('http:')) throw new Error('이 HTML 테스트는 HTTP 프록시만 지원합니다.');
       const sanitize = createSanitizer([proxy?.username, proxy?.password]);
       const controller = new AbortController(); active = controller;

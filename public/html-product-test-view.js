@@ -44,6 +44,11 @@
       event.preventDefault(); if (running) return;
       const status = query('productHtmlTestStatus');
       if (query('connectionTestButton').disabled) { status.textContent = '진행 중인 접속 테스트가 끝난 후 실행하세요.'; return; }
+      if (!query('connectionTestProxy').value) {
+        status.textContent = '천유 HTML 테스트에 사용할 프록시를 먼저 선택하세요.';
+        query('connectionTestProxy').focus();
+        return;
+      }
       running = true;
       const controls = ['productHtmlTestButton', 'productHtmlTestUrl', 'productHtmlCompareBrowser', 'connectionTestButton', 'connectionTestProxy', 'connectionTestBrowserMode'].map(query);
       controls.forEach((node) => { node.disabled = true; });

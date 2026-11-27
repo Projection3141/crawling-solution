@@ -9,23 +9,26 @@ const { getLightweightLaunchArgs, installLightweightNetworkPolicy } = require(".
 
 const appSource = fs.readFileSync(path.join(__dirname, "../public/app.js"), "utf8");
 const html = fs.readFileSync(path.join(__dirname, "../public/index.html"), "utf8");
-const account = { accountId: "fixture", accountPw: "fixture" };
+const account = { accountId: "fixture", accountPw: "fixture", cheonyuProxyServer: "http://proxy.fixture.invalid:8080" };
 
 function uiFunctions(names, globals = {}) {
   const context = vm.createContext(globals);
   for (const name of names) {
-    const source = appSource.match(new RegExp(`^function ${name}\\([^]*?^\\}`, "m"));
+    const source = appSource.match(new RegExp(`^(?:async )?function ${name}\\([^]*?^\\}`, "m"));
     assert.ok(source, `${name} function exists`);
     vm.runInContext(source[0], context);
   }
   return context;
 }
 
-test("브라우저 표시는 기본이고 명시적 숨김 및 기존 요청 간격은 유지된다", () => {
+test("브라우저 표기와 이미지 차단이 수집 기본값이다", () => {
   const defaults = getPublicDefaults({});
   const config = resolveRunConfig(account, {});
   assert.equal(defaults.envDefaults.showBrowser, true);
+  assert.equal(defaults.envDefaults.blockImages, true);
   assert.equal(config.headless, false);
+  assert.equal(config.blockImages, true);
+  assert.deepEqual(getLightweightLaunchArgs(config), ["--blink-settings=imagesEnabled=false"]);
   assert.equal(config.requestDelayMs, 300);
   assert.equal(config.detailRequestDelayMs, 1000);
   assert.equal(config.detailConcurrency, 3);
@@ -44,12 +47,138 @@ test("프록시 교체 페이지 설정은 기본 10이며 안전한 정수로 �
   }
 });
 
+test("천유 수집과 배치는 프록시 없이 IPC를 보내지 않고 과자생각은 유지한다", async () => {
+  const calls = [];
+  const selected = { localCredentialId: "member", accountId: "fixture", accountPw: "fixture" };
+  const context = uiFunctions(["requireRegisteredAccountPayload", "requireCheonyuProxyPayload", "startCollectionPayload", "startCollectionBatch"], {
+    state: { accounts: [{ id: "member", loginId: "fixture", password: "fixture" }], defaults: { envDefaults: { mall: "cheonyu" } } },
+    withCollectionRetryAccounts: payload => payload,
+    window: { collectorApp: {
+      start: async payload => { calls.push(payload); return { id: "run" }; },
+      startBatch: async payloads => { calls.push(payloads); return payloads.map(() => ({ id: "run" })); },
+      getState: async () => ({}),
+    } }, registerCollectionRepeatPlan: () => {}, handleStateChanged: () => {}, showSuccess: () => {}, displayNumber: String,
+  });
+  await assert.rejects(context.startCollectionPayload({ ...selected, mall: "cheonyu" }), /프록시를 먼저 선택/);
+  await assert.rejects(context.startCollectionPayload(selected), /프록시를 먼저 선택/);
+  await assert.rejects(context.startCollectionBatch([
+    { ...selected, mall: "cheonyu", proxyProfileId: "fixture" }, { ...selected, mall: "cheonyu" },
+  ]), /프록시를 먼저 선택/);
+  assert.equal(calls.length, 0);
+  await context.startCollectionPayload({ ...selected, mall: "ccdome" });
+  await context.startCollectionPayload({ ...selected, mall: "cheonyu", proxyProfileId: "fixture" });
+  assert.equal(calls.length, 2);
+});
+
+test("환경 계정이 있어도 등록 계정만 표시하고 계정 미등록·미선택·삭제 시 실행하지 않는다", async () => {
+  const stored = new Map();
+  const select = { value: "", children: [], replaceChildren() { this.children = []; }, append(node) { this.children.push(node); } };
+  const state = { accounts: [], defaults: { envDefaults: { mall: "cheonyu", hasAccountId: true, hasAccountPw: true } } };
+  const elements = { accountSelect: select, accountHelp: { textContent: "" }, mall: { value: "cheonyu" }, category: { value: "" } };
+  const context = uiFunctions(["getSelectedAccount", "updateAccountHelp", "renderAccountSelect", "buildPayload",
+    "requireRegisteredAccountPayload", "requireCheonyuProxyPayload", "startCollectionPayload", "startCollectionBatch"], {
+    state, elements, SELECTED_ACCOUNT_STORAGE_KEY: "selected",
+    brandCollectionView: { setAccounts() {} }, optionBarcodeView: { setAccounts() {} },
+    document: { createElement: () => ({ value: "", textContent: "" }) },
+    localStorage: { getItem: key => stored.get(key), setItem: (key, value) => stored.set(key, value), removeItem: key => stored.delete(key) },
+    window: { collectorApp: { start() { assert.fail("must not send an IPC request"); }, startBatch() { assert.fail("must not send an IPC batch"); } } },
+  });
+  context.renderAccountSelect();
+  assert.deepEqual(select.children.map(option => option.textContent), ["계정을 먼저 등록하세요"]);
+  assert.match(elements.accountHelp.textContent, /한 개 이상 등록/);
+  assert.throws(() => context.buildPayload(), /등록하고.*선택/);
+  await assert.rejects(context.startCollectionPayload({ mall: "cheonyu", proxyProfileId: "proxy" }), /등록.*선택/);
+  state.accounts.push({ id: "member", name: "등록 계정", loginId: "fixture", password: "fixture" });
+  context.renderAccountSelect();
+  assert.deepEqual(select.children.map(option => option.textContent), ["등록 계정 선택", "등록 계정"]);
+  const selected = { mall: "cheonyu", proxyProfileId: "proxy", localCredentialId: "member", accountId: "fixture", accountPw: "fixture" };
+  assert.doesNotThrow(() => context.requireRegisteredAccountPayload(selected));
+  assert.throws(() => context.requireRegisteredAccountPayload({ ...selected, accountPw: "other" }), /등록.*선택/);
+  await assert.rejects(context.startCollectionBatch([selected, { ...selected, localCredentialId: "deleted" }]), /등록.*선택/);
+  state.accounts.splice(0);
+  await assert.rejects(context.startCollectionPayload(selected), /등록.*선택/);
+});
+
+test("천유 장바구니·계정 생성은 프록시 미선택 시 시작하지 않는다", async () => {
+  const selections = {
+    cartCheonyuAccountSelect: { value: "cheonyu" }, cartCcdomeAccountSelect: { value: "ccdome" },
+    cartCheonyuProxyProfileSelect: { value: "" }, browserMode: { value: "show-no-images" },
+    cheonyuProxyProfileSelect: { value: "", focus() {} },
+  };
+  const status = { hidden: true, textContent: "" }; let signupCalls = 0;
+  const context = uiFunctions(["buildCartBatchPayload", "createCheonyuAccount"], {
+    elements: selections, getAccountByLocalId: id => id ? { loginId: id, password: "fixture", name: id, id } : null,
+    document: { querySelector: () => status }, window: { collectorApp: { runTestAccountSignup: async () => { signupCalls++; } } },
+  });
+  assert.throws(() => context.buildCartBatchPayload(), /천유 장바구니.*프록시/);
+  selections.cartCheonyuAccountSelect.value = "";
+  assert.equal(context.buildCartBatchPayload().proxyProfileId, undefined);
+  selections.cartCheonyuAccountSelect.value = "cheonyu";
+  selections.cartCheonyuProxyProfileSelect.value = "fixture";
+  assert.equal(context.buildCartBatchPayload().proxyProfileId, "fixture");
+  const button = { disabled: false };
+  await context.createCheonyuAccount({ currentTarget: button });
+  assert.equal(signupCalls, 0);
+  assert.equal(button.disabled, false);
+  assert.equal(status.hidden, false);
+  assert.match(status.textContent, /프록시를 먼저 선택/);
+});
+
+test("접속 테스트는 천유 하위 도메인·끝점에도 프록시를 요구하고 다른 URL은 직접 테스트한다", async t => {
+  process.env.PLAYWRIGHT_BROWSERS_PATH ||= "0";
+  const { chromium } = require("playwright");
+  const browser = await chromium.launch({ headless: true });
+  t.after(() => browser.close());
+  const context = await browser.newContext(); await context.setOffline(true);
+  const page = await context.newPage(); page.setDefaultTimeout(5000);
+  const $ = cheerio.load(html);
+  await page.setContent($("#connectionTestForm").toString() + $("#connectionTestResults").toString() +
+    $('section[aria-label="천유 상품 HTML 직접 요청"]').toString());
+  await page.addScriptTag({ path: path.join(__dirname, "../public/html-product-test-view.js") });
+  await page.addScriptTag({ path: path.join(__dirname, "../public/connection-test-view.js") });
+  await page.evaluate(() => {
+    window.requests = [];
+    window.collectorApp = {
+      testConnection: async input => { window.requests.push({ kind: "connection", ...input }); return {
+        success: true, proxyName: "fixture", requestedUrl: input.url, startedAt: new Date().toISOString(), elapsedMs: 1, statusCode: 200, message: "fixture",
+      }; },
+      testProductHtml: async input => { window.requests.push({ kind: "html", ...input }); return { success: false, productId: "fixture", proxyName: "fixture", reason: "fixture" }; },
+    };
+    const view = window.createConnectionTestView({ document, getApi: () => window.collectorApp });
+    view.setProxies([{ id: "fixture", name: "fixture", server: "http://proxy.fixture.invalid:8080" }]);
+    view.bindEvents();
+  });
+  for (const target of ["https://CHEONYU.COM./", "https://sub.cheonyu.com/member/login.html"]) {
+    await page.locator("#connectionTestUrl").fill(target);
+    await page.locator("#connectionTestButton").click();
+    assert.match(await page.locator("#connectionTestStatus").innerText(), /프록시를 먼저 선택/);
+  }
+  assert.equal(await page.evaluate(() => window.requests.length), 0);
+  await page.locator("#connectionTestUrl").fill("https://cheonyu.com.other.invalid/");
+  await page.locator("#connectionTestButton").click();
+  await page.waitForFunction(() => window.requests.length === 1);
+  assert.equal(await page.evaluate(() => window.requests[0].proxyProfileId), "");
+  await page.locator("#connectionTestProxy").selectOption("fixture");
+  await page.locator("#connectionTestUrl").fill("https://www.cheonyu.com/");
+  await page.locator("#connectionTestButton").click();
+  await page.waitForFunction(() => window.requests.length === 2);
+  await page.locator("#connectionTestProxy").selectOption("");
+  await page.locator("#productHtmlTestUrl").fill("93060");
+  await page.locator("#productHtmlTestButton").click();
+  assert.match(await page.locator("#productHtmlTestStatus").innerText(), /프록시를 먼저 선택/);
+  assert.equal(await page.evaluate(() => window.requests.length), 2);
+  await page.locator("#connectionTestProxy").selectOption("fixture");
+  await page.locator("#productHtmlTestButton").click();
+  await page.waitForFunction(() => window.requests.length === 3);
+  assert.equal(await page.evaluate(() => window.requests[2].kind), "html");
+});
+
 test("화면의 기본 표시·선택 문구와 프록시 입력을 제공하고 User-Agent 입력은 제거한다", () => {
   const $ = cheerio.load(html);
   assert.equal($("#mall option[value='']").text(), "쇼핑몰을 선택하세요");
-  assert.equal($("#browserMode option[selected]").val(), "show");
   for (const selector of ["#browserMode", "#lifecycleBrowser"]) {
     assert.deepEqual($(`${selector} option`).map((_, option) => $(option).val()).get(), ["show", "show-no-images", "hide"]);
+    assert.equal($(`${selector} option[selected]`).val(), "show-no-images");
   }
   assert.equal($("#cheonyuUserAgent").length, 0);
   assert.equal($("details.advanced-settings #proxyRotationPages").length, 1);
@@ -91,7 +220,7 @@ test("수집 요청에는 천유 프록시 교체 간격만 추가되고 다른 
   };
   const context = uiFunctions(["setNumberIfPresent", "buildPayload"], {
     elements, state: { defaults: { envDefaults: { mall: "cheonyu" } } },
-    getSelectedAccount: () => null, getExecutionOptions: () => ({}), validateDetailPageRange: () => {},
+    getSelectedAccount: () => ({ id: "member", loginId: "fixture", password: "fixture" }), getExecutionOptions: () => ({}), validateDetailPageRange: () => {},
   });
   const payload = context.buildPayload();
   assert.equal(payload.proxyRotationPages, 7);
@@ -117,11 +246,13 @@ test("화면의 프록시 교체 간격은 main 입력 허용 목록을 통과�
   const context = vm.createContext({});
   vm.runInContext(normalizeSource[0], context);
   const request = context.normalizeRunInput({ ...account, mall: "cheonyu", showBrowser: true, blockImages: true, proxyRotationPages: 7, unexpected: "discard" });
-  assert.equal(resolveRunConfig(request, {}).blockImages, true);
-  assert.equal(resolveRunConfig(request, {}).headless, false);
+  // Main resolves the selected profile after accepting only the public request fields.
+  const config = resolveRunConfig({ ...request, cheonyuProxyServer: account.cheonyuProxyServer }, {});
+  assert.equal(config.blockImages, true);
+  assert.equal(config.headless, false);
   assert.equal(request.proxyRotationPages, 7);
   assert.equal(request.unexpected, undefined);
-  assert.equal(resolveRunConfig(request, {}).proxyRotationPages, 7);
+  assert.equal(config.proxyRotationPages, 7);
 });
 
 test("실패 안내는 실제 저장 범위를 표시하고 역순·중간 누락을 완료로 과장하지 않는다", () => {

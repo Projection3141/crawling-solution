@@ -4,8 +4,20 @@ const fs = require("node:fs/promises");
 const path = require("node:path");
 const { chromium } = require("playwright");
 const { getLightweightLaunchArgs, installLightweightNetworkPolicy } = require("../src/utils/browser");
+const { requireProxy } = require("../src/utils/required-proxy");
+const { createSanitizer } = require("../src/utils/collection-diagnostics");
 
 async function main() {
+  const proxyArg = process.argv.indexOf("--proxy-env");
+  const proxyIndex = proxyArg >= 0 ? Number(process.argv[proxyArg + 1]) : 0;
+  if (!Number.isSafeInteger(proxyIndex) || proxyIndex < 1) {
+    throw new Error("천유 진단도 프록시 선택이 필수입니다. --proxy-env 1처럼 .env의 프록시 번호를 지정하세요.");
+  }
+  require("dotenv").config({ quiet: true });
+  const prefix = `CHEONYU_PROXY_${proxyIndex}_`;
+  const proxy = requireProxy({ server: process.env[prefix + "SERVER"],
+    username: process.env[prefix + "USERNAME"], password: process.env[prefix + "PASSWORD"] }, "천유 진단");
+  const sanitize = createSanitizer([proxy.username, proxy.password]);
   const mode = process.argv[2] || "headed";
   if (!["headed", "headless", "chromium-headless"].includes(mode)) {
     throw new Error("mode: headed | headless | chromium-headless");
@@ -15,7 +27,7 @@ async function main() {
   const directory = path.resolve(__dirname, "../out/connection-investigation");
   await fs.mkdir(directory, { recursive: true });
   const id = `${new Date().toISOString().replace(/[:.]/g, "-")}-${mode}`;
-  const report = { at: new Date().toISOString(), mode, collectionPolicy, proxy: false, results: [] };
+  const report = { at: new Date().toISOString(), mode, collectionPolicy, proxy: true, results: [] };
   const browser = await chromium.launch({
     headless: !showBrowser,
     ...(mode === "chromium-headless" ? { channel: "chromium" } : {}),
@@ -23,7 +35,7 @@ async function main() {
     timeout: 30000,
   });
   try {
-    const context = await browser.newContext({ viewport: { width: 1440, height: 1000 } });
+    const context = await browser.newContext({ viewport: { width: 1440, height: 1000 }, proxy });
     if (collectionPolicy) await installLightweightNetworkPolicy(context, { showBrowser });
     const page = await context.newPage();
     page.on("dialog", (dialog) => { void dialog.dismiss().catch(() => {}); });
@@ -45,8 +57,8 @@ async function main() {
         result.error = error.message;
       }
       result.elapsedMs = Date.now() - started;
-      report.results.push(result);
-      console.log(JSON.stringify(result));
+      report.results.push(sanitize(result));
+      console.log(JSON.stringify(sanitize(result)));
       if (result.error || result.status === 403 || result.status === 429) break;
     }
   } finally {

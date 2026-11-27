@@ -7,6 +7,7 @@ const { chromium } = require('playwright');
 const { resolveRunConfig, normalizeProxyCredentials } = require('../src/config');
 const { loginCheonyu } = require('../src/malls/cheonyu/site');
 const { getLightweightLaunchArgs, installLightweightNetworkPolicy } = require('../src/utils/browser');
+const { requireProxy } = require('../src/utils/required-proxy');
 
 const DAILY_LIMIT = 10;
 const BASE_URL = 'https://www.cheonyu.com';
@@ -214,12 +215,15 @@ function createBrandCollector({ directory, getProxy = () => null, browserType = 
       if (!String(input.accountId || '').trim() || !input.accountPw) throw new Error('등록한 천유 로그인 계정을 선택하세요.');
       const proxy = input.proxyProfileId ? getProxy(input.proxyProfileId) : null;
       if (input.proxyProfileId && !proxy) throw new Error('선택한 프록시를 찾을 수 없습니다.');
+      requireProxy(proxy, '천유 브랜드 수집');
+      const normalizedProxy = normalizeProxyCredentials(proxy, '브랜드 수집 프록시');
       const config = resolveRunConfig({ mall: 'cheonyu', category: '-1', accountId: input.accountId, accountPw: input.accountPw,
-        showBrowser: input.showBrowser === true }, {});
-      browser = await browserType.launch({ headless: config.headless, args: getLightweightLaunchArgs({ showBrowser: config.showBrowser }) });
+        showBrowser: input.showBrowser, cheonyuProxyProfileId: input.proxyProfileId, cheonyuProxyServer: normalizedProxy.server,
+        cheonyuProxyUsername: normalizedProxy.username, cheonyuProxyPassword: normalizedProxy.password }, {});
+      browser = await browserType.launch({ headless: config.headless, args: getLightweightLaunchArgs(config) });
       const context = await browser.newContext({ acceptDownloads: true, viewport: config.viewport, userAgent: config.userAgent,
-        ...(proxy ? { proxy: normalizeProxyCredentials(proxy, '브랜드 수집 프록시') } : {}) });
-      await installLightweightNetworkPolicy(context, { showBrowser: config.showBrowser });
+        proxy: normalizedProxy });
+      await installLightweightNetworkPolicy(context, config);
       const page = await context.newPage();
       // 로그인/팝업 안내는 대기 중인 작업을 멈추지 않도록 닫는다.
       page.on('dialog', dialog => { if (page.listenerCount('dialog') === 1) void dialog.dismiss().catch(() => {}); });

@@ -4,6 +4,7 @@ const { isRecoverableStickySessionError, isTerminalStickyConnectionError } = req
 const { describeDiagnosticPage, recordDiagnostic } = require("../../utils/collection-diagnostics");
 const { normalizeStockStatus } = require("../../utils/inventory");
 const { addProductsFromListPagesToCart, parseLoginState } = require("./site");
+const { classifyCheonyuOptionRows, isDefaultOptionCandidate, MATCHED_DEFAULT_OPTION_STOCK } = require("./option-classification");
 const { clearCartByCartIds, parseCartHtml, readCartHtml } = require("./cart");
 const {
   createCartOptionMatchKey,
@@ -11,15 +12,21 @@ const {
   mergeCheonyuDetailInventoryItems,
 } = require("./cart-stock");
 
-function getDetailOptionHints(product) {
+function readDetailOptionRows(product) {
   let options = product.detailOptions;
   if (typeof options === "string") {
     try { options = JSON.parse(options); }
     catch { return []; }
   }
-  return Array.isArray(options)
-    ? options.filter(option => /^\d+$/.test(String(option?.optionId || "")) && String(option.optionId) !== "0")
-    : [];
+  return Array.isArray(options) ? options : [];
+}
+
+function getDetailOptionHints(product) {
+  if (product.detailOptionKind && product.detailOptionKind !== "option") return [];
+  const classification = classifyCheonyuOptionRows(readDetailOptionRows(product), {
+    hasOptionBadge: product.hasOptionHint === true,
+  });
+  return classification.kind === "option" ? classification.options : [];
 }
 
 function optionKey(row) {
@@ -32,6 +39,14 @@ function cartKey(row) {
 
 function cartRowId(row) {
   return String(row.cartCheckId || row.inPIDX || "");
+}
+
+function popupStockLabelKey(row) {
+  const label = String(row.optionText || "").normalize("NFKC");
+  const note = label.match(/\s*\(\s*(?:현\s*재고\s*)?(\d+(?:,\d{3})*)\s*개\s*\)\s*$/);
+  if (!note || Number(note[1].replace(/,/g, "")) !== row.maxStock) return null;
+  const name = label.slice(0, note.index).trim();
+  return name ? createCartOptionMatchKey(row.productId, name) : null;
 }
 
 function submissionPlan(selectedRows, popupRows) {
@@ -82,7 +97,7 @@ function isCartHandshake(data, eligible) {
 }
 
 function cleanupError(reason, details = {}, cause) {
-  return Object.assign(new Error("새 상품 수집에서 추가한 장바구니 행의 정리를 확인하지 못했습니다. 장바구니를 확인하세요.", { cause }),
+  return Object.assign(new Error("이번 수집에서 추가한 장바구니 행의 정리를 확인하지 못했습니다. 장바구니를 확인하세요.", { cause }),
     { code: "CART_CLEANUP_INCOMPLETE", retryable: false, details: { reason, ...details } });
 }
 
@@ -159,14 +174,20 @@ function inspectCartRows(current, before, pending, protectedProducts) {
 }
 
 /** Keep page-local ownership across retries of the same logged-in operation. */
-function createNewProductOptionProbe(config, { listUrl, sourcePage, products, onProgress = () => {} }) {
+function createNewProductOptionProbe(config, { listUrl, sourcePage, products, onProgress = () => {}, barcodeBatch }) {
   const hints = new Map();
   const productsWithHints = new Set();
+  const productsWithActualDetailOptions = new Set();
   const optionProducts = [];
+  const compareDefaultStock = config.collectionKind === "newProducts" && !barcodeBatch;
   for (const product of products) {
+    if (product.detailOptionKind === "single") continue;
     const options = getDetailOptionHints(product);
-    if (!options.length && product.hasOptionHint !== true) continue;
+    if (!options.length && product.hasOptionHint !== true && product.detailOptionKind !== "unknown") continue;
     const productId = String(product.productId);
+    const detailOptions = classifyCheonyuOptionRows(readDetailOptionRows(product)).options;
+    const hasNamedDetailOptions = detailOptions.some(option => !isDefaultOptionCandidate(option.optionName));
+    if (detailOptions.length) productsWithActualDetailOptions.add(productId);
     if (options.length) productsWithHints.add(productId);
     for (const option of options) {
       const row = { sourceMall: config.mall, categoryCode: config.category, productId,
@@ -177,7 +198,8 @@ function createNewProductOptionProbe(config, { listUrl, sourcePage, products, on
     }
     if (!product.isSoldOut) {
       // Use the authenticated listing values for stock and purchase controls.
-      optionProducts.push({ productId, page: sourcePage, quantity: 1 });
+      optionProducts.push({ productId, page: barcodeBatch ? product.page : sourcePage, quantity: 1,
+        ...(compareDefaultStock ? { hasNamedDetailOptions, representativeStockQuantity: product.representativeStockQuantity } : {}) });
     }
   }
 
@@ -189,12 +211,13 @@ function createNewProductOptionProbe(config, { listUrl, sourcePage, products, on
   const pending = new Map();
   const review = new Map();
   const protectedCartProducts = new Set();
+  const singleProductIds = new Set();
   const productsById = new Map(products.map(product => [String(product.productId), product]));
   let baseline;
   let completed;
 
   function deferProduct(productId, reason) {
-    const product = productsById.get(productId);
+    const product = productsById.get(productId) || {};
     if (!review.has(productId)) {
       review.set(productId, { productId, productName: product.productName, productUrl: product.productUrl,
         sourcePage, sourceMonth: product.sourceMonth, listUrl, reasons: [], cartRowsRemain: false });
@@ -249,8 +272,38 @@ function createNewProductOptionProbe(config, { listUrl, sourcePage, products, on
       if (remaining.owned.size || ids.some(id => snapshot.has(id))) {
         throw cleanupError("CART_ROWS_REMAIN_AFTER_DELETE", { remainingCount: remaining.owned.size });
       }
+      initial = remaining;
     }
+    if (barcodeBatch && initial.presentProducts.size) {
+      throw cleanupError("UNVERIFIED_CART_ROWS_REMAIN", { productCount: initial.presentProducts.size });
+    }
+    await barcodeBatch?.trackCart(null);
     pending.clear();
+  }
+
+  function cartBarcodes(analysis) {
+    return Array.from(analysis.owned).filter(([, row]) => {
+      const number = row.rawProductNoText.match(/상품번호\s*\[\s*(\d+)\s*\]/)?.[1];
+      return number === row.productId && /^\d{13}$/.test(String(row.barcode || ""));
+    }).map(([key, row]) => ({
+      productId: row.productId,
+      optionId: pending.get(key).optionId,
+      optionText: pending.get(key).optionText,
+      barcode: row.barcode,
+    }));
+  }
+
+  async function trackCart() {
+    if (!barcodeBatch || !pending.size) return;
+    await barcodeBatch.trackCart({
+      baseline: Array.from(baseline, ([id, row]) => [id, {
+        productId: row.productId, optionText: row.optionText, requestedQty: row.requestedQty,
+      }]),
+      pending: Array.from(pending, ([key, row]) => [key, {
+        productId: row.productId, optionId: row.optionId, optionText: row.optionText,
+        requestedQty: row.requestedQty, cartMatchKeys: row.cartMatchKeys,
+      }]),
+    });
   }
 
   function isIdentifiedOption(row) {
@@ -263,10 +316,27 @@ function createNewProductOptionProbe(config, { listUrl, sourcePage, products, on
   function rememberSubmission(ids, selectedRows, popupRows) {
     const observed = new Map();
     const usedCartKeys = new Map();
+    const labelCounts = new Map();
+    if (barcodeBatch) {
+      for (const row of popupRows) {
+        if (row.hasOption !== true || !row.optionText) continue;
+        for (const key of new Set([cartKey(row), popupStockLabelKey(row)].filter(Boolean))) {
+          labelCounts.set(key, (labelCounts.get(key) || 0) + 1);
+        }
+      }
+    }
     for (const option of pending.values()) {
       for (const key of option.cartMatchKeys) usedCartKeys.set(key, option);
     }
     const submitted = new Set(ids.map(String));
+    for (const productId of submitted) {
+      const rows = popupRows.filter(row => String(row.productId) === productId);
+      if (rows.length && rows.every(row => row.complete && row.optionKind === "single" && row.hasOption === false)) {
+        if (productsWithActualDetailOptions.has(productId)) {
+          deferProduct(productId, { code: "OPTION_CLASSIFICATION_AMBIGUOUS", message: "상세 선택지와 팝업의 옵션없음 표시가 일치하지 않습니다." });
+        } else singleProductIds.add(productId);
+      }
+    }
     const selectedProductIds = new Set();
     for (const row of selectedRows) {
       const productId = String(row.productId);
@@ -275,6 +345,7 @@ function createNewProductOptionProbe(config, { listUrl, sourcePage, products, on
         throw new Error("장바구니에 담을 상품 또는 수량을 확인하지 못했습니다.");
       }
       selectedProductIds.add(productId);
+      if (singleProductIds.has(productId)) continue;
       const detail = hints.get(identity);
       const names = { optionId: row.optionId, popupOption: row.optionText, detailOption: detail?.optionText };
       if (!isIdentifiedOption(row) || !row.complete || !row.optionText) {
@@ -283,6 +354,11 @@ function createNewProductOptionProbe(config, { listUrl, sourcePage, products, on
       }
 
       const cartMatchKeys = new Set([cartKey(row)]);
+      if (barcodeBatch) {
+        // A stock suffix can disappear in the cart. Match the shorter label only when no other option uses it.
+        const stockLabel = popupStockLabelKey(row);
+        if (labelCounts.get(stockLabel) === 1) cartMatchKeys.add(stockLabel);
+      }
       if (detail?.optionText) {
         cartMatchKeys.add(cartKey(detail));
         const name = String(detail.optionText).normalize("NFKC")
@@ -303,17 +379,20 @@ function createNewProductOptionProbe(config, { listUrl, sourcePage, products, on
     }
     if (selectedProductIds.size !== submitted.size) throw new Error("장바구니에 담을 옵션을 확인하지 못했습니다.");
 
-    const approved = selectedRows.filter(row => !review.has(String(row.productId)));
+    const approved = selectedRows.filter(row => !review.has(String(row.productId)) && !singleProductIds.has(String(row.productId)));
     const plan = approved.length ? submissionPlan(approved, popupRows) : undefined;
     for (const [key, row] of observed) {
       if (!review.has(String(row.productId))) pending.set(key, row);
     }
-    return { plan, excludedProductIds: [...submitted].filter(id => review.has(id)) };
+    return { plan, excludedProductIds: [...submitted].filter(id => review.has(id) || singleProductIds.has(id)) };
   }
 
   async function readOptions(connection) {
     if (completed) return completed;
-    if (!optionProducts.length) return { inventoryItems: Array.from(hints.values()), popupOptionItems: [] };
+    if (!optionProducts.length) {
+      await barcodeBatch?.save([], 0);
+      return { inventoryItems: Array.from(hints.values()), popupOptionItems: [], optionReviewItems: [], singleProductIds: [] };
+    }
     try {
       await cleanup(connection);
       baseline = await readCart(connection);
@@ -325,12 +404,13 @@ function createNewProductOptionProbe(config, { listUrl, sourcePage, products, on
       }
       const requested = optionProducts.filter(product => !review.has(product.productId));
       if (!requested.length) {
+        await barcodeBatch?.save([], review.size);
         completed = { inventoryItems: Array.from(hints.values()).filter(row => !review.has(row.productId)),
           popupOptionItems: [], optionReviewItems: Array.from(review.values()) };
         return completed;
       }
       const requestedIds = new Set(requested.map(product => product.productId));
-      onProgress({ stage: "inventory", message: `새 옵션 상품 ${requested.length}개의 장바구니 바코드를 확인합니다.` });
+      onProgress({ stage: "inventory", message: `옵션 상품 ${requested.length}개의 장바구니 바코드를 확인합니다.` });
       // The site's initial bulk click can ask the browser to jump straight to
       // step 6. Permit that write only once we have verified the popup rows.
       const rejected = new AbortController();
@@ -363,10 +443,11 @@ function createNewProductOptionProbe(config, { listUrl, sourcePage, products, on
             await checkActive(connection);
             throwIfAborted(operationSignal);
             const { plan, excludedProductIds } = rememberSubmission(ids, rows, popupRows);
+            await trackCart();
             authorizedSubmission = plan;
             return excludedProductIds;
           },
-        }, () => {}, operationSignal);
+        }, barcodeBatch ? onProgress : () => {}, operationSignal);
         if (rejected.signal.aborted) throw rejected.signal.reason;
       } catch (error) {
         throw rejected.signal.reason || error;
@@ -374,19 +455,41 @@ function createNewProductOptionProbe(config, { listUrl, sourcePage, products, on
         await connection.page.unroute(matchesCartEndpoint, guard).catch(() => {});
       }
       const batches = result.pageResults.map(page => page.bulkResult);
-      if (batches.some(batch => batch.excludedProductIds?.length)) {
-        throw new Error("새 상품 목록에서 옵션 팝업을 확인하지 못했습니다.");
+      const excludedIds = new Set();
+      for (const batch of batches) {
+        const reasons = new Map((batch.excludedProducts || []).map(item => [String(item.productId), item]));
+        const ids = new Set([...(batch.excludedProductIds || []).map(String), ...reasons.keys()]);
+        for (const productId of ids) {
+          if (!requestedIds.has(productId)) throw new Error("보류할 옵션 상품을 요청 목록과 대조하지 못했습니다.");
+          excludedIds.add(productId);
+          const reason = reasons.get(productId);
+          deferProduct(productId, {
+            code: reason?.reasonCode || "OPTION_POPUP_UNAVAILABLE",
+            message: reason?.reason || "목록에서 상품을 선택하거나 옵션 팝업을 확인하지 못했습니다.",
+          });
+        }
+      }
+      if (excludedIds.size) {
+        onProgress({ stage: "option-pending", level: "warn",
+          message: `선택·옵션 확인 불가 상품 ${excludedIds.size}개를 보류하고 나머지 상품 수집을 계속합니다: ${[...excludedIds].join(", ")}` });
       }
       const unavailable = new Set(batches.flatMap(batch => batch.unavailableProductIds || []).map(String));
-      const popupOptionItems = batches.flatMap(batch => batch.popupOptionRows)
+      const popupRows = batches.flatMap(batch => batch.popupOptionRows || []);
+      for (const row of popupRows) {
+        if (row.optionClassificationReason === MATCHED_DEFAULT_OPTION_STOCK) singleProductIds.add(String(row.productId));
+      }
+      const popupOptionItems = popupRows
         .filter(isIdentifiedOption);
-      const popupInventory = createCheonyuPopupInventoryItems({ products, popupOptionRows: popupOptionItems,
+      const singlePopupRows = popupRows.filter(row =>
+        singleProductIds.has(String(row.productId)) && row.optionKind === "single" && row.hasOption === false);
+      const popupInventory = createCheonyuPopupInventoryItems({ products, popupOptionRows: [...popupOptionItems, ...singlePopupRows],
         directProductIds: Array.from(eligible), config });
       const byOption = new Map(popupInventory.map(row => [optionKey(row), row]));
       const observedProducts = new Set(popupInventory.map(row => String(row.productId)));
       for (const hint of hints.values()) {
         const productId = hint.productId;
-        if (requestedIds.has(productId) && !review.has(productId) && !unavailable.has(productId) && !byOption.has(optionKey(hint))) {
+        if (requestedIds.has(productId) && !singleProductIds.has(productId) &&
+            !review.has(productId) && !unavailable.has(productId) && !byOption.has(optionKey(hint))) {
           deferProduct(productId, { code: "POPUP_OPTION_ID_MISMATCH", optionId: hint.optionId, detailOption: hint.optionText });
         }
       }
@@ -399,12 +502,33 @@ function createNewProductOptionProbe(config, { listUrl, sourcePage, products, on
       let cart, analysis;
       for (let attempt = 0; pending.size && attempt < 3; attempt++) {
         if (attempt) await sleepWithSignal(500, connection.signal);
-        cart = await readCart(connection, { observeStock: true });
+        cart = await readCart(connection, { observeStock: !barcodeBatch });
         analysis = inspectCartRows(cart, baseline, pending, protectedCartProducts);
         if (Array.from(pending.entries()).every(([key, row]) =>
           analysis.owned.has(key) || analysis.uncertainProducts.has(String(row.productId)))) break;
       }
       if (analysis) recordCartIssues(analysis);
+      if (barcodeBatch) {
+        const rows = analysis ? cartBarcodes(analysis) : [];
+        const verified = new Set(rows.map(optionKey));
+        let missingCartRow = false;
+        for (const [key, popup] of pending) {
+          if (!verified.has(key)) {
+            const found = analysis.owned.has(key);
+            missingCartRow ||= !found;
+            deferProduct(String(popup.productId), { code: found ? "MISSING_OPTION_BARCODE" : "MISSING_CART_OPTION",
+              optionId: popup.optionId, popupOption: popup.optionText });
+          }
+        }
+        if (missingCartRow) {
+          await barcodeBatch.saveRecovered(rows);
+          await cleanup(connection, cart, analysis);
+          throw new Error("담은 옵션 중 일부를 장바구니 행과 대조하지 못했습니다.");
+        }
+        await barcodeBatch.save(rows, review.size);
+        await cleanup(connection, cart, analysis);
+        return { saved: true };
+      }
       const cartInventory = [];
       for (const [key, popup] of pending) {
         const productId = String(popup.productId);
@@ -434,7 +558,9 @@ function createNewProductOptionProbe(config, { listUrl, sourcePage, products, on
       const merged = mergeCheonyuDetailInventoryItems(popupInventory, cartInventory);
       const observed = new Set(merged.map(optionKey));
       completed = {
-        inventoryItems: [...merged, ...Array.from(hints.values()).filter(row => !observed.has(optionKey(row)))]
+        singleProductIds: [...singleProductIds].filter(id => !review.has(id)),
+        inventoryItems: [...merged, ...Array.from(hints.values()).filter(row =>
+          !singleProductIds.has(row.productId) && !observed.has(optionKey(row)))]
           .filter(row => !review.has(String(row.productId))),
         popupOptionItems: popupOptionItems.filter(row => !review.has(String(row.productId))),
         optionReviewItems: Array.from(review.values()),
@@ -442,7 +568,7 @@ function createNewProductOptionProbe(config, { listUrl, sourcePage, products, on
       return completed;
     } catch (error) {
       let failure = error;
-      if (pending.size && !connection.signal?.aborted && !isRecoverableStickySessionError(error) &&
+      if (!barcodeBatch && pending.size && !connection.signal?.aborted && !isRecoverableStickySessionError(error) &&
           !isTerminalStickyConnectionError(error)) {
         try {
           await cleanup(connection);
@@ -463,6 +589,18 @@ function createNewProductOptionProbe(config, { listUrl, sourcePage, products, on
     }
   }
 
+  if (barcodeBatch) {
+    readOptions.recoverCart = async (connection, journal, { archiveSaved = false } = {}) => {
+      baseline = new Map(journal.baseline);
+      for (const [key, row] of journal.pending) pending.set(key, row);
+      // Reconcile a request whose response may have been lost before retrying.
+      await sleepWithSignal(500, connection.signal);
+      const cart = await readCart(connection);
+      const analysis = inspectCartRows(cart, baseline, pending, protectedCartProducts);
+      if (!archiveSaved) await barcodeBatch.saveRecovered(cartBarcodes(analysis));
+      await cleanup(connection, cart, analysis);
+    };
+  }
   readOptions.hasPendingCart = () => pending.size > 0;
   return readOptions;
 }

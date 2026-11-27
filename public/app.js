@@ -165,6 +165,12 @@ const brandCollectionView = window.createBrandCollectionView({
   getAccounts: () => state.accounts,
 });
 
+const optionBarcodeView = window.createOptionBarcodeView({
+  document,
+  getApi: () => window.collectorApp,
+  getAccounts: () => state.accounts,
+});
+
 const RUNNING_STATUSES = new Set([
   "queued",
   "running",
@@ -174,7 +180,8 @@ const lifecycleCollectionView = window.createLifecycleCollectionView({
   document, getState: () => state, chooseOutput: chooseOutputDirectory,
   getOutputDirectory: () => elements.outputDirectory.value,
   start: async payload => {
-    await startCollectionPayload(payload);
+    if (Array.isArray(payload)) await startCollectionBatch(payload);
+    else await startCollectionPayload(payload);
     switchView("runs");
   },
 });
@@ -214,15 +221,6 @@ function formatDetailProgress(progress, summary) {
 
 function writeStoredAccounts(accounts) {
   localStorage.setItem(ACCOUNT_STORAGE_KEY, JSON.stringify(accounts));
-}
-
-function maskPassword(password) {
-  const text = String(password || "");
-
-  if (!text) return "";
-  if (text.length <= 2) return "*".repeat(text.length);
-
-  return `${text.slice(0, 1)}${"*".repeat(Math.max(text.length - 2, 4))}${text.slice(-1)}`;
 }
 
 function getProxyProfile(profileId) {
@@ -272,7 +270,7 @@ function renderProxyProfileSelects(preferredId = null) {
 
     const emptyOption = document.createElement("option");
     emptyOption.value = "";
-    emptyOption.textContent = "프록시 사용 안 함";
+    emptyOption.textContent = "프록시 선택 (필수)";
     select.append(emptyOption);
 
     for (const profile of profiles) {
@@ -294,9 +292,9 @@ function renderProxyProfileSelects(preferredId = null) {
   const selected = getProxyProfile(selectedId);
   elements.cheonyuProxyHelp.textContent = selected
     ? selected.includeInRotation === false
-      ? "수집 순환에서 제외된 프록시입니다. 수집하려면 포함 설정을 켜거나 다른 프록시를 선택하세요. 테스트 화면에서는 확인할 수 있습니다."
-      : `${selected.name}부터 수집 순환에 포함된 프록시만 사용합니다. 교체 간격은 고급 공통 설정에서 지정합니다.`
-    : "프록시를 사용하지 않고 직접 연결합니다.";
+      ? `수집 순환에서 제외된 프록시지만 천유 계정 생성에는 사용됩니다. 수집에 사용하려면 포함 설정을 켜거나 다른 프록시를 선택하세요.`
+      : `${selected.name}은 천유 계정 생성에 사용되며 수집은 이 프록시부터 순환합니다. 교체 간격은 고급 공통 설정에서 지정합니다.`
+    : "천유 수집·장바구니·계정 생성에는 프록시 선택이 필수입니다. 미선택 시 실행하지 않습니다.";
 }
 
 /** 수집과 장바구니의 프록시 선택을 동일하게 유지한다. */
@@ -402,16 +400,17 @@ function getSelectedAccount() {
 
 function renderAccountSelect() {
   brandCollectionView.setAccounts();
+  optionBarcodeView.setAccounts();
   const savedSelectedId = localStorage.getItem(SELECTED_ACCOUNT_STORAGE_KEY) || "";
   const currentValue = elements.accountSelect.value || savedSelectedId;
   const hasSavedAccount = state.accounts.some((account) => account.id === currentValue);
 
   elements.accountSelect.replaceChildren();
 
-  const envOption = document.createElement("option");
-  envOption.value = "";
-  envOption.textContent = "계정 선택 안 함";
-  elements.accountSelect.append(envOption);
+  const placeholder = document.createElement("option");
+  placeholder.value = "";
+  placeholder.textContent = state.accounts.length ? "등록 계정 선택" : "계정을 먼저 등록하세요";
+  elements.accountSelect.append(placeholder);
 
   for (const account of state.accounts) {
     const option = document.createElement("option");
@@ -447,7 +446,7 @@ function renderAccountList() {
 
     name.textContent = account.name;
     loginId.textContent = `ID: ${account.loginId}`;
-    password.textContent = `PW: ${maskPassword(account.password)}`;
+    password.textContent = `PW: ${String(account.password ?? "")}`;
 
     info.append(name, loginId, password);
 
@@ -483,13 +482,9 @@ function updateAccountHelp() {
 
   localStorage.removeItem(SELECTED_ACCOUNT_STORAGE_KEY);
 
-  const envAccountReady =
-    state.defaults?.envDefaults?.hasAccountId &&
-    state.defaults?.envDefaults?.hasAccountPw;
-
-  elements.accountHelp.textContent = envAccountReady
-    ? "등록 계정을 선택하지 않으면 공통 .env 계정을 사용합니다."
-    : "등록 계정을 선택하세요. .env 계정은 현재 설정되어 있지 않습니다.";
+  elements.accountHelp.textContent = state.accounts.length
+    ? "수집에 사용할 등록 계정을 선택하세요."
+    : "계정을 한 개 이상 등록한 뒤 선택해야 수집할 수 있습니다.";
 }
 
 function saveRegisteredAccount({ name, loginId, password }, { select = false, date = new Date() } = {}) {
@@ -543,6 +538,13 @@ async function createCheonyuAccount(event) {
     return { outcome: "busy" };
   }
 
+  if (!elements.cheonyuProxyProfileSelect.value) {
+    status.hidden = false;
+    status.textContent = "천유 계정 생성에 사용할 프록시를 먼저 선택하세요.";
+    elements.cheonyuProxyProfileSelect.focus();
+    return { outcome: "failed" };
+  }
+
   button.disabled = true;
   status.hidden = false;
   status.textContent = "천유 계정 생성을 진행합니다.";
@@ -550,7 +552,9 @@ async function createCheonyuAccount(event) {
   try {
     /** 2. 기존 Electron 계정 생성 API 호출 */
     const { id, pw, canceled } =
-      await window.collectorApp.runTestAccountSignup();
+      await window.collectorApp.runTestAccountSignup({
+        proxyProfileId: elements.cheonyuProxyProfileSelect.value,
+      });
 
     if (canceled) {
       status.textContent = "가입 확인이 취소되었습니다.";
@@ -1168,6 +1172,7 @@ function buildPayload() {
   }
 
   const selectedAccount = getSelectedAccount();
+  if (!selectedAccount) throw new Error("계정을 한 개 이상 등록하고 수집에 사용할 계정을 선택하세요.");
 
   if (selectedAccount) {
     payload.accountId = selectedAccount.loginId;
@@ -1342,6 +1347,7 @@ function getStatusLabel(status) {
   const labels = {
     idle: "대기",
     queued: "대기 중",
+    waiting: "대기 중",
     running: "실행 중",
     canceling: "취소 중",
     canceled: "취소됨",
@@ -1394,10 +1400,15 @@ function getProgressPercent(run) {
   const status = run?.status;
 
   if (status === "completed") return 100;
-  if (["canceled", "failed"].includes(status)) return 0;
 
   const progress = run?.progress || {};
   const summary = run?.summary || {};
+  const range = progress.pageRange || summary.pageRange;
+  if (run?.request?.workerAccounts?.length) {
+    const total = range?.pageEnd - range?.pageStart + 1;
+    return total > 0 ? Math.min(99, (range.collectedPageCount || 0) / total * 100) : 0;
+  }
+  if (["canceled", "failed"].includes(status)) return 0;
 
   if (
     progress.stage === "detail" &&
@@ -1409,7 +1420,6 @@ function getProgressPercent(run) {
     return Math.min(99, Math.max(5, (current / total) * 100));
   }
 
-  const range = progress.pageRange || summary.pageRange;
   const current = progress.currentPage || range?.collectedLastPage;
 
   if (!range || !current || !range.pageEnd) {
@@ -1712,6 +1722,7 @@ function scheduleRepeatRuns(applicationState) {
           "cheonyu",
       ).toLowerCase();
       plan.nextPageOrder =
+        !plan.batchPayloads &&
         run.status === "failed" &&
         plan.consecutiveFailureCount >= 2 &&
         mall === "cheonyu"
@@ -1763,11 +1774,21 @@ function scheduleRepeatRuns(applicationState) {
 
         const nextPageOrder =
           plan.nextPageOrder === "reverse" ? "reverse" : "forward";
-        const nextRunPayload = {
+        const nextRunPayload = withCollectionRetryAccounts({
           ...plan.basePayload,
           pageOrder: nextPageOrder,
-        };
-        const nextRun = await window.collectorApp.start(nextRunPayload);
+        });
+        const nextBatchPayloads = plan.batchPayloads?.map(withCollectionRetryAccounts);
+        if (nextBatchPayloads) {
+          nextBatchPayloads.forEach(requireRegisteredAccountPayload);
+          nextBatchPayloads.forEach(requireCheonyuProxyPayload);
+        } else {
+          requireRegisteredAccountPayload(nextRunPayload);
+          requireCheonyuProxyPayload(nextRunPayload);
+        }
+        const nextRun = nextBatchPayloads
+          ? (await window.collectorApp.startBatch(nextBatchPayloads))[0]
+          : await window.collectorApp.start(nextRunPayload);
         const carriedFailureCount =
           nextPageOrder === "reverse"
             ? 0
@@ -1777,9 +1798,10 @@ function scheduleRepeatRuns(applicationState) {
         state.repeatPlans.set(nextRun.id, {
           anchorAtMs: plan.anchorAtMs,
           basePayload: {
-            ...plan.basePayload,
+            ...nextRunPayload,
             pageOrder: "forward",
           },
+          batchPayloads: nextBatchPayloads,
           nextRunAt: null,
           consecutiveFailureCount: carriedFailureCount,
           nextPageOrder: "forward",
@@ -1919,6 +1941,9 @@ function createOptionReviewList(items, isOpen) {
     MISSING_OPTION_BARCODE: "옵션 바코드를 확인하지 못함",
     CART_PRODUCT_ALREADY_PRESENT: "같은 상품이 이미 장바구니에 있음",
     POPUP_OPTION_ID_MISMATCH: "상세페이지와 팝업의 옵션을 대조하지 못함",
+    LIST_CONTROLS_DISABLED: "상품 체크박스 또는 수량 입력 비활성화",
+    OPTION_CLASSIFICATION_AMBIGUOUS: "옵션 여부를 명확하게 확인하지 못함",
+    OPTION_POPUP_UNAVAILABLE: "목록에서 상품 선택 또는 옵션 확인 불가",
   };
 
   for (const item of items) {
@@ -1982,6 +2007,7 @@ function createOptionReviewList(items, isOpen) {
 
 function createRunCard(run, optionReviewOpen = true) {
   const summary = run.summary || {};
+  const workerAccounts = run.request?.workerAccounts || [];
   const optionReviewItems = Array.isArray(summary.optionReviewItems) ? summary.optionReviewItems : [];
   const optionReviewCount = run.status === "completed" && run.request?.collectionKind === "newProducts"
     ? Math.max(Number(summary.optionReviewCount) || 0, optionReviewItems.length)
@@ -2009,9 +2035,15 @@ function createRunCard(run, optionReviewOpen = true) {
     ({ initial: "최초 등록", longTerm: "장기 갱신", shortTerm: "단기 갱신", inventory: `재고 파악 · ${({ attention: "주목받는 베스트", stationery: "문구점 베스트", snack: "과자 베스트", popular: "인기상품" })[run.request?.inventoryBest] || "베스트"}`, newProducts: "새 제품 수집", changes: `상품 변동 확인 · ${({ soldOut: "품절", restock30: "재입고 30일", restock90: "재입고 90일" })[run.request?.changeType] || "품절"}`, restock: "상품 변동 확인" })[run.request?.collectionKind] || (run.request?.collectionMode === "detail"
       ? `상세 수집 (${run.request?.detailTargetMode === "pending" ? "신규·미수집" : "전체"})`
       : "일반 수집");
+  const offset = run.request?.inventoryProductOffset;
+  const limit = run.request?.inventoryProductLimit;
+  const rankScope = Number.isSafeInteger(offset) && Number.isSafeInteger(limit)
+    ? ` · ${displayNumber(offset + 1)}~${displayNumber(offset + limit)}위` : "";
   title.textContent =
     `${mallLabel} · ${modeLabel} · ` +
-    `${run.request?.accountName || ".env 계정"}` +
+    (workerAccounts.length ? `${displayNumber(workerAccounts.length)}개 계정` : run.request?.accountName || "등록 계정") +
+    (run.request?.collectionKind === "newProducts" ? ` · ${run.request.newProductScope === "productIds" ? "상품 번호로 선택" : "신규 출시(2달)"}` : "") +
+    rankScope +
     (run.request?.proxyEnabled
       ? ` · 프록시 ${run.request?.proxyProfileName || "등록 프로필"}`
       : "");
@@ -2046,6 +2078,46 @@ function createRunCard(run, optionReviewOpen = true) {
     message.textContent = `수집 결과를 저장했습니다. 옵션 확인이 필요한 상품 ${displayNumber(optionReviewCount)}개는 등록을 보류했습니다.`;
   }
   card.append(header, progressBar, message);
+  if (workerAccounts.length) {
+    const list = document.createElement("ul");
+    list.className = "run-workers";
+    list.setAttribute("aria-label", "계정별 페이지 진행 상황");
+    workerAccounts.forEach((account, index) => {
+      const worker = run.progress?.workers?.find(item => item.index === index);
+      const item = document.createElement("li");
+      const start = worker?.pageStart;
+      const end = worker?.pageEnd;
+      const page = worker?.currentPage;
+      const parts = [account];
+      if (start && end) {
+        const range = start === end ? displayNumber(start) : `${displayNumber(start)}~${displayNumber(end)}`;
+        parts.push(`${range}페이지 배정`);
+      }
+      if (page && start !== end) parts.push(`현재 ${displayNumber(page)}페이지`);
+      const workerStatus = worker?.status || "queued";
+      const stopped = ["failed", "canceled"].includes(run.status) &&
+        !["failed", "canceled", "completed"].includes(workerStatus);
+      parts.push(getStatusLabel(stopped ? "canceled" : workerStatus));
+      parts.push(`${displayNumber(worker?.completedPageCount ?? 0)}페이지 완료`);
+      item.textContent = parts.join(" · ");
+      list.append(item);
+    });
+    card.append(list);
+  }
+  if (run.retryHistory?.length) {
+    const history = document.createElement("details");
+    history.className = "warning-message";
+    const heading = document.createElement("summary");
+    heading.textContent = `계정 재시도 이력 · 실패 ${run.retryHistory.length}회`;
+    history.append(heading);
+    for (const attempt of run.retryHistory) {
+      const line = document.createElement("p");
+      line.textContent = `${attempt.attempt}번째 · ${attempt.accountName} · ${attempt.error}` +
+        (attempt.outputDirectory ? ` · 저장 위치 ${attempt.outputDirectory}` : "");
+      history.append(line);
+    }
+    card.append(history);
+  }
   if (optionReviewCount > 0 && optionReviewItems.length > 0) {
     card.append(createOptionReviewList(optionReviewItems, optionReviewOpen));
   }
@@ -2113,9 +2185,17 @@ function createRunCard(run, optionReviewOpen = true) {
   const metrics = document.createElement("div");
   metrics.className = "metrics-grid";
   const progress = run.progress || {};
+  const isInventory = run.request?.collectionKind === "inventory";
+  const byProductId = run.request?.newProductScope === "productIds";
+  const pageRange = progress.pageRange || summary.pageRange;
+  const totalPages = pageRange?.pageEnd - pageRange?.pageStart + 1;
 
   metrics.append(
-    createMetricCard("수집 페이지", formatPageRange(progress, summary)),
+    byProductId
+      ? createMetricCard("상품번호 확인", `${displayNumber(pageRange?.collectedPageCount ?? 0)} / ${displayNumber(run.request.newProductIds?.length ?? 0)}개`)
+      : workerAccounts.length
+      ? createMetricCard("전체 완료 페이지", `${displayNumber(pageRange?.collectedPageCount ?? 0)} / ${displayNumber(totalPages >= 0 ? totalPages : null)}`)
+      : createMetricCard("수집 페이지", formatPageRange(progress, summary)),
     createMetricCard(
       "전체 상품 감지 수",
       displayNumber(
@@ -2131,7 +2211,7 @@ function createRunCard(run, optionReviewOpen = true) {
       ),
     ),
     createMetricCard(
-      "수집 가능한 상품 수(일반)",
+      isInventory ? "수집 가능한 상품 수" : "수집 가능한 상품 수(일반)",
       displayNumber(
         summary.targetProductCount ??
         progress.targetProductCount,
@@ -2142,7 +2222,7 @@ function createRunCard(run, optionReviewOpen = true) {
       formatDetailProgress(progress, summary),
     ),
     createMetricCard(
-      "수집한 상품 수(품절 제외, 옵션 포함)",
+      isInventory ? "수집한 재고 행 수(옵션 포함)" : "수집한 상품 수(품절 제외, 옵션 포함)",
       displayNumber(
         summary.inventoryRowCount ?? progress.inventoryRowCount ??
         summary.productSummaryCount ?? progress.productSummaryCount,
@@ -2168,6 +2248,15 @@ function createRunCard(run, optionReviewOpen = true) {
         ),
       ),
     );
+  }
+
+  const surplusExcluded = summary.surplusExcludedProductCount ?? progress.surplusExcludedProductCount;
+  const notFoundIds = summary.notFoundProductIds ?? progress.notFoundProductIds ?? [];
+  if (byProductId && notFoundIds.length) {
+    metrics.append(createMetricCard("검색 결과 없는 상품번호", notFoundIds.join(", ")));
+  }
+  if (run.request?.excludePreviousSurplusStock || surplusExcluded > 0) {
+    metrics.append(createMetricCard("재고 여유로 제외한 상품 수", displayNumber(surplusExcluded ?? 0)));
   }
 
   if (run.request?.collectionKind === "newProducts" && (summary.optionTargetCount || progress.optionPendingCount)) {
@@ -2398,21 +2487,49 @@ async function handleSubmit(event) {
   }
 }
 
-async function startCollectionPayload(payload) {
-    const run = await window.collectorApp.start(payload);
+function registerCollectionRepeatPlan(run, payload, batchPayloads) {
+  if (payload.executionOptions?.runMode !== "repeat") return;
+  const basePayload = { ...payload, pageOrder: "forward" };
+  delete basePayload.excludePreviousSurplusStock;
+  state.repeatPlans.set(run.id, {
+    basePayload,
+    batchPayloads,
+    nextRunAt: null,
+    consecutiveFailureCount: 0,
+    nextPageOrder: "forward",
+    terminalStatusHandled: false,
+  });
+}
 
-    if (payload.executionOptions.runMode === "repeat") {
-      state.repeatPlans.set(run.id, {
-        basePayload: {
-          ...payload,
-          pageOrder: "forward",
-        },
-        nextRunAt: null,
-        consecutiveFailureCount: 0,
-        nextPageOrder: "forward",
-        terminalStatusHandled: false,
-      });
-    }
+function withCollectionRetryAccounts(payload) {
+  const mall = payload.mall || state.defaults?.envDefaults?.mall || "cheonyu";
+  return { ...payload, retryAccounts: state.accounts
+    .filter(account => !account.mall || account.mall === mall)
+    .map(account => ({ mall, accountId: account.loginId, accountPw: account.password,
+      accountName: account.name, localCredentialId: account.id })) };
+}
+
+function requireRegisteredAccountPayload(payload) {
+  const account = state.accounts.find(item => item.id && item.id === payload.localCredentialId);
+  if (!account || !String(account.loginId || "").trim() || !String(account.password || "") ||
+      account.loginId !== payload.accountId || account.password !== payload.accountPw) {
+    throw new Error("계정을 한 개 이상 등록하고 수집에 사용할 등록 계정을 선택하세요.");
+  }
+}
+
+function requireCheonyuProxyPayload(payload) {
+  const mall = payload.mall || state.defaults?.envDefaults?.mall || "cheonyu";
+  if (mall === "cheonyu" && !String(payload.proxyProfileId || "").trim()) {
+    throw new Error("천유 작업에 사용할 프록시를 먼저 선택하세요.");
+  }
+}
+
+async function startCollectionPayload(payload) {
+    requireRegisteredAccountPayload(payload);
+    requireCheonyuProxyPayload(payload);
+    payload = withCollectionRetryAccounts(payload);
+    const run = await window.collectorApp.start(payload);
+    registerCollectionRepeatPlan(run, payload);
 
     handleStateChanged(await window.collectorApp.getState());
 
@@ -2420,6 +2537,25 @@ async function startCollectionPayload(payload) {
       `${({ initial: "최초 등록", longTerm: "장기 갱신", shortTerm: "단기 갱신", inventory: "재고 파악", newProducts: "새 제품 수집", changes: "상품 변동 확인", restock: "상품 변동 확인" })[payload.collectionKind] || (payload.collectionMode === "detail" ? "상세 수집" : "일반 수집")} 실행을 추가했습니다.`,
     );
     return run;
+}
+
+async function startCollectionBatch(payloads) {
+  if (!Array.isArray(payloads) || !payloads.length) throw new Error("실행할 수집 요청이 없습니다.");
+  payloads.forEach(requireRegisteredAccountPayload);
+  payloads.forEach(requireCheonyuProxyPayload);
+  if (payloads[0].collectionKind === "changes") {
+    payloads = payloads.map(withCollectionRetryAccounts);
+    const [run] = await window.collectorApp.startBatch(payloads);
+    registerCollectionRepeatPlan(run, payloads[0], payloads);
+    handleStateChanged(await window.collectorApp.getState());
+    showSuccess(`${displayNumber(payloads.length)}개 계정으로 상품 변동 확인을 시작했습니다.`);
+    return;
+  }
+  payloads = payloads.map(withCollectionRetryAccounts);
+  const runs = await window.collectorApp.startBatch(payloads);
+  runs.forEach((run, index) => registerCollectionRepeatPlan(run, payloads[index]));
+  handleStateChanged(await window.collectorApp.getState());
+  showSuccess(`${displayNumber(runs.length)}개 계정의 인기상품 재고 파악을 시작했습니다.`);
 }
 
 /** 특정 실행만 취소한다. */
@@ -2522,6 +2658,7 @@ function buildCartBatchPayload() {
 
   if (accounts.cheonyu) {
     payload.proxyProfileId = elements.cartCheonyuProxyProfileSelect?.value || "";
+    if (!payload.proxyProfileId) throw new Error("천유 장바구니 작업에 사용할 프록시를 먼저 선택하세요.");
   }
 
   return payload;
@@ -2746,6 +2883,7 @@ elements.sendTestNotificationButton.addEventListener("click", sendTestNotificati
 collectionUploadLogView.bindEvents();
 connectionTestView.bindEvents();
 brandCollectionView.bindEvents();
+optionBarcodeView.bindEvents();
 
 elements.collectionMode.addEventListener("change", updateCollectionModeGuide);
 elements.detailTargetMode.addEventListener("change", updateCollectionModeGuide);
@@ -2872,25 +3010,16 @@ initialize().catch((error) => {
 });
 
 
-/**
- * 천유 계정 자동생성 스케줄러
- *
- * 기능
- * 1. 일일 실행 목표 설정
- * 2. 실행 즉시 첫 작업 시작
- * 3. 작업 사이 최소 10분 간격 유지
- * 4. 한국 시간 기준 일일 초기화
- * 5. 다음 날 같은 시각부터 반복
- * 6. localStorage 설정 복원
- * 7. 중복 실행 및 자동생성 중지 처리
- */
 
+/** 1. 자동생성 저장 키 및 시간 설정 */
 const AUTO_SIGNUP_STORAGE_KEY =
-  "mall-collector-cheonyu-auto-signup-v1";
+  "mall-collector-cheonyu-auto-signup-v2";
 
-const AUTO_SIGNUP_INTERVAL_MS = 10 * 60 * 1000;
+const AUTO_SIGNUP_MIN_MS = 2 * 60 * 1000;
+const AUTO_SIGNUP_MAX_MS = 2 * 60 * 60 * 1000;
 const AUTO_SIGNUP_DAY_MS = 24 * 60 * 60 * 1000;
 const AUTO_SIGNUP_KST_OFFSET_MS = 9 * 60 * 60 * 1000;
+
 
 /** 1. 화면 요소 */
 const autoSignupUI = {
@@ -2926,6 +3055,76 @@ function getAutoSignupDayKey(timestamp = Date.now()) {
     .slice(0, 10);
 }
 
+
+/** 2. 범위 내 무작위 정수 */
+function autoSignupRandom(min, max) {
+  return Math.floor(Math.random() * (max - min + 1)) + min;
+}
+
+/** 3. 하루 목표 및 시작 시각 생성 */
+function createAutoSignupDailyPlan(now = Date.now(), immediate = false) {
+  const dayStart = getAutoSignupDayStart(now);
+  const target = autoSignupRandom(0, 4);
+
+  /** 첫날은 즉시, 이후에는 09~18시 사이 무작위 시작 */
+  const remaining = Math.max(0, target - 1);
+  const lastMinute = 18 * 60 - 1 - remaining * 2;
+
+  const randomMinute = autoSignupRandom(9 * 60, lastMinute);
+  const startAtMs = immediate
+    ? now
+    : dayStart + randomMinute * 60 * 1000;
+
+  return {
+    enabled: true,
+    target,
+    dayKey: getAutoSignupDayKey(now),
+    attempts: 0,
+    successes: 0,
+    lastAttemptAtMs: 0,
+    nextAtMs: target > 0 ? startAtMs : 0,
+    initialDay: immediate,
+  };
+}
+
+/** 4. 다음 실행 간격을 2~120분 사이에서 결정 */
+function getRandomAutoSignupNextAt(now, plan) {
+  const dayStart = getAutoSignupDayStart(now);
+
+  /** 첫날은 자정까지, 이후에는 18시까지만 실행 */
+  const cutoff = plan.initialDay
+    ? dayStart + AUTO_SIGNUP_DAY_MS
+    : dayStart + 18 * 60 * 60 * 1000;
+
+  /** 남은 계정들이 최소 2분 간격으로 실행될 시간 확보 */
+  const remainingAfterNext = Math.max(
+    0,
+    plan.target - plan.attempts - 1
+  );
+
+  const latestPossible = (
+    cutoff -
+    60 * 1000 -
+    remainingAfterNext * AUTO_SIGNUP_MIN_MS
+  );
+
+  const maxDelay = Math.min(
+    AUTO_SIGNUP_MAX_MS,
+    latestPossible - now
+  );
+
+  /** 남은 시간이 부족하면 당일 추가 실행하지 않음 */
+  if (maxDelay < AUTO_SIGNUP_MIN_MS) return 0;
+
+  const randomMinutes = autoSignupRandom(
+    2,
+    Math.floor(maxDelay / 60000)
+  );
+
+  return now + randomMinutes * 60000;
+}
+
+
 /** 4. 한국 시간 표시 */
 function formatAutoSignupTime(timestamp) {
   return new Date(timestamp).toLocaleString("ko-KR", {
@@ -2940,7 +3139,7 @@ function formatAutoSignupTime(timestamp) {
   });
 }
 
-/** 5. 저장된 계획 복원 */
+/** 5. 저장된 자동생성 일정 복원 */
 function readAutoSignupPlan() {
   try {
     const raw = JSON.parse(
@@ -2950,15 +3149,12 @@ function readAutoSignupPlan() {
     if (!raw || typeof raw !== "object") return null;
 
     const target = Number(raw.target);
-    const startOffsetMs = Number(raw.startOffsetMs);
 
     if (
       !Number.isInteger(target) ||
-      target < 1 ||
-      target > 144 ||
-      !Number.isFinite(startOffsetMs) ||
-      startOffsetMs < 0 ||
-      startOffsetMs >= AUTO_SIGNUP_DAY_MS
+      target < 0 ||
+      target > 4 ||
+      !/^\d{4}-\d{2}-\d{2}$/.test(String(raw.dayKey || ""))
     ) {
       return null;
     }
@@ -2966,17 +3162,18 @@ function readAutoSignupPlan() {
     return {
       enabled: raw.enabled === true,
       target,
-      startOffsetMs,
-      dayKey: String(raw.dayKey || ""),
+      dayKey: raw.dayKey,
       attempts: Math.max(0, Number(raw.attempts) || 0),
       successes: Math.max(0, Number(raw.successes) || 0),
       lastAttemptAtMs: Number(raw.lastAttemptAtMs) || 0,
-      nextAtMs: Number(raw.nextAtMs) || Date.now(),
+      nextAtMs: Number(raw.nextAtMs) || 0,
+      initialDay: raw.initialDay === true,
     };
   } catch {
     return null;
   }
 }
+
 
 /** 6. 실행 상태 */
 const autoSignupState = {
@@ -2996,53 +3193,62 @@ function saveAutoSignupPlan() {
   );
 }
 
-/** 8. 날짜 변경 시 일일 실행 횟수 초기화 */
+
+/** 6. 매일 한국 시간 00시에 목표와 시작 시각 재설정 */
 function syncAutoSignupDay(now = Date.now()) {
   const plan = autoSignupState.plan;
 
   if (!plan) return;
 
-  const dayKey = getAutoSignupDayKey(now);
+  const today = getAutoSignupDayKey(now);
 
-  if (plan.dayKey === dayKey) return;
+  /** 이미 오늘의 목표가 설정되어 있다면 유지 */
+  if (plan.dayKey === today) return;
 
-  plan.dayKey = dayKey;
-  plan.attempts = 0;
-  plan.successes = 0;
+  /** 자동생성 활성화 여부만 이전 설정에서 유지 */
+  const enabled = plan.enabled;
 
-  /** 날짜가 바뀌어도 직전 실행과 10분 간격 유지 */
-  plan.nextAtMs = Math.max(
-    getAutoSignupDayStart(now) + plan.startOffsetMs,
-    plan.lastAttemptAtMs + AUTO_SIGNUP_INTERVAL_MS
-  );
+  autoSignupState.plan = {
+    ...createAutoSignupDailyPlan(now, false),
+    enabled,
+  };
 
+  autoSignupState.lastResult = "";
   saveAutoSignupPlan();
 }
 
-/** 9. 다음 실행 시각 계산 */
+
+
+/** 7. 다음 예약 시각 계산 */
 function getAutoSignupNextTime(now = Date.now()) {
   const plan = autoSignupState.plan;
 
   if (!plan?.enabled) return null;
 
-  const nextMidnight =
-    getAutoSignupDayStart(now) + AUTO_SIGNUP_DAY_MS;
+  const dayStart = getAutoSignupDayStart(now);
+  const nextMidnight = dayStart + AUTO_SIGNUP_DAY_MS;
 
-  /** 목표 달성 또는 당일 실행 시간이 끝났다면 다음 날로 이동 */
+  const cutoff = plan.initialDay
+    ? nextMidnight
+    : dayStart + 18 * 60 * 60 * 1000;
+
+  /** 목표 달성 또는 당일 생성 시간 종료 시 자정까지 대기 */
   if (
+    plan.target === 0 ||
     plan.attempts >= plan.target ||
-    plan.nextAtMs >= nextMidnight
+    !plan.nextAtMs ||
+    plan.nextAtMs >= cutoff ||
+    now >= cutoff
   ) {
-    return Math.max(
-      nextMidnight + plan.startOffsetMs,
-      plan.lastAttemptAtMs + AUTO_SIGNUP_INTERVAL_MS
-    );
+    return nextMidnight;
   }
 
   return Math.max(now, plan.nextAtMs);
 }
 
-/** 10. 자동생성 진행 상태 표시 */
+
+
+/** 8. 오늘 생성 현황과 다음 실행 시각 표시 */
 function renderAutoSignupStatus() {
   const plan = autoSignupState.plan;
   const status = autoSignupUI.status;
@@ -3053,36 +3259,52 @@ function renderAutoSignupStatus() {
     return;
   }
 
-  const running = autoSignupState.running;
-  const enabled = plan.enabled;
-
-  autoSignupUI.stopButton.hidden = !enabled;
+  autoSignupUI.stopButton.hidden = !plan.enabled;
 
   const progress =
     `오늘 실행 ${plan.attempts}/${plan.target}회` +
-    ` · 등록 완료 ${plan.successes}개`;
+    ` · 등록 성공 ${plan.successes}개`;
 
-  if (!enabled) {
-    status.textContent = running
-      ? `자동생성 중지 요청 · 현재 작업 종료 대기 · ${progress}`
-      : `자동생성 중지됨 · ${progress}`;
+  if (!plan.enabled) {
+    status.textContent = `자동생성 중지됨 · ${progress}`;
     return;
   }
 
-  if (running) {
-    status.textContent = `자동생성 작업 진행 중 · ${progress}`;
+  if (autoSignupState.running) {
+    status.textContent = `자동생성 진행 중 · ${progress}`;
+    return;
+  }
+
+  /** 당일 목표를 모두 실행한 경우 */
+  if (plan.attempts >= plan.target) {
+    status.textContent =
+      `오늘 ${plan.attempts}회 생성을 완료했습니다.` +
+      ` · 등록 성공 ${plan.successes}개` +
+      ` · 다음 생성시간: 익일 00시 목표 확정 후 표시`;
     return;
   }
 
   const nextAt = getAutoSignupNextTime();
 
+  /** 오늘 남은 작업을 실행할 수 없는 경우 */
+  if (
+    nextAt ===
+    getAutoSignupDayStart() + AUTO_SIGNUP_DAY_MS
+  ) {
+    status.textContent =
+      `${progress} · 오늘 생성 가능 시간 종료` +
+      ` · 다음 생성시간: 익일 00시 목표 확정 후 표시`;
+    return;
+  }
+
   status.textContent =
     `자동생성 활성 · ${progress}` +
-    ` · 다음 실행 ${formatAutoSignupTime(nextAt)}` +
+    ` · 다음 생성시간: ${formatAutoSignupTime(nextAt)}` +
     (autoSignupState.lastResult
       ? ` · ${autoSignupState.lastResult}`
       : "");
 }
+
 
 /** 11. 실행 타이머 정리 */
 function clearAutoSignupTimer() {
@@ -3121,7 +3343,8 @@ function scheduleAutoSignup() {
   }, delay);
 }
 
-/** 13. 기존 계정 생성 처리기를 1회 실행 */
+
+/** 9. 무작위 간격에 따른 계정 생성 실행 */
 async function executeAutoSignupStep() {
   syncAutoSignupDay();
 
@@ -3134,47 +3357,52 @@ async function executeAutoSignupStep() {
 
   const now = Date.now();
   const nextAt = getAutoSignupNextTime(now);
+  const dayStart = getAutoSignupDayStart(now);
 
-  /** 예약 시각에 도달하지 않았다면 다시 대기 */
+  const cutoff = plan.initialDay
+    ? dayStart + AUTO_SIGNUP_DAY_MS
+    : dayStart + 18 * 60 * 60 * 1000;
+
+  /** 목표 달성 또는 예약 시각 미도달 */
   if (
-    nextAt === null ||
     plan.attempts >= plan.target ||
-    now < nextAt
+    nextAt === null ||
+    now < nextAt ||
+    now >= cutoff
   ) {
     scheduleAutoSignup();
     return;
   }
 
-  /** 수동 생성 또는 다른 자동생성 작업과 충돌 방지 */
+  /** 수동 계정 생성과 충돌하면 무작위 간격으로 연기 */
   if (autoSignupUI.signupButton.disabled) {
-    plan.nextAtMs = now + AUTO_SIGNUP_INTERVAL_MS;
-    autoSignupState.lastResult = "기존 계정 생성 작업으로 이번 실행 연기";
+    plan.nextAtMs = getRandomAutoSignupNextAt(now, plan);
+    autoSignupState.lastResult = "기존 작업 진행으로 실행 연기";
 
     saveAutoSignupPlan();
     scheduleAutoSignup();
     return;
   }
 
-  /** 실행 전 횟수를 먼저 저장하여 새로고침 중복 요청 방지 */
+  /** 실행 횟수를 먼저 저장하여 중복 실행 방지 */
   plan.attempts += 1;
   plan.lastAttemptAtMs = now;
-  plan.nextAtMs = now + AUTO_SIGNUP_INTERVAL_MS;
+
+  plan.nextAtMs = plan.attempts < plan.target
+    ? getRandomAutoSignupNextAt(now, plan)
+    : 0;
 
   const executionDay = plan.dayKey;
 
   autoSignupState.running = true;
   autoSignupState.lastResult = "";
+
   saveAutoSignupPlan();
   renderAutoSignupStatus();
 
-  let result;
-
   try {
-    /**
-     * 실제 수동 버튼과 동일한 함수 호출
-     * 가입 확인 및 계정 목록 저장 절차 유지
-     */
-    result = await createCheonyuAccount({
+    /** 기존 계정 생성 함수 재사용 */
+    const result = await createCheonyuAccount({
       currentTarget: autoSignupUI.signupButton,
     });
 
@@ -3183,24 +3411,27 @@ async function executeAutoSignupStep() {
         plan.successes += 1;
       }
 
-      autoSignupState.lastResult = "최근 작업 등록 완료";
+      autoSignupState.lastResult = "최근 계정 등록 완료";
     } else if (result?.outcome === "canceled") {
-      autoSignupState.lastResult = "최근 작업 가입 취소";
+      autoSignupState.lastResult = "최근 가입 취소";
     } else {
-      autoSignupState.lastResult = "최근 작업 실패";
+      autoSignupState.lastResult = "최근 생성 실패";
     }
   } catch (error) {
     autoSignupState.lastResult =
-      `최근 작업 오류: ${error.message || "알 수 없는 오류"}`;
+      `생성 오류: ${error.message || "알 수 없는 오류"}`;
   } finally {
     autoSignupState.running = false;
 
-    /**
-     * 이전 가입 작업이 10분 이상 걸렸다면
-     * 완료 이후 최소 10분을 기다려 중복 실행 방지
-     */
-    if (plan.nextAtMs <= Date.now()) {
-      plan.nextAtMs = Date.now() + AUTO_SIGNUP_INTERVAL_MS;
+    /** 실제 작업 종료 후 다음 무작위 간격 다시 계산 */
+    if (
+      plan.dayKey === getAutoSignupDayKey() &&
+      plan.attempts < plan.target
+    ) {
+      plan.nextAtMs = getRandomAutoSignupNextAt(
+        Date.now(),
+        plan
+      );
     }
 
     saveAutoSignupPlan();
@@ -3208,43 +3439,55 @@ async function executeAutoSignupStep() {
   }
 }
 
-/** 14. 모달 열기 */
+
+
+/** 10. 자동생성 모달 열기 */
 function openAutoSignupModal() {
   syncAutoSignupDay();
 
-  const now = Date.now();
   const plan = autoSignupState.plan;
 
-  const attempts = plan?.attempts || 0;
-
-  /** 현재 시각부터 자정까지 가능한 10분 간격 실행 횟수 */
-  const availableSlots = Math.ceil(
-    (
-      getAutoSignupDayStart(now) +
-      AUTO_SIGNUP_DAY_MS -
-      now
-    ) / AUTO_SIGNUP_INTERVAL_MS
-  );
-
-  const maxTarget = Math.min(144, attempts + availableSlots);
-
-  autoSignupUI.countInput.max = String(maxTarget);
-  autoSignupUI.countInput.value = String(
-    Math.min(
-      maxTarget,
-      Math.max(1, plan?.target || 5)
-    )
-  );
-
-  autoSignupUI.countHelp.textContent =
-    `오늘 남은 실행 가능 횟수 ${availableSlots}회` +
-    ` · 이미 실행 ${attempts}회` +
-    ` · 오늘 목표 최대 ${maxTarget}회`;
+  autoSignupUI.countHelp.textContent = plan
+    ? `오늘 무작위 생성 목표: ${plan.target}회` +
+      ` · 현재 실행 ${plan.attempts}회` +
+      ` · 등록 성공 ${plan.successes}개`
+    : "실행 시 오늘 목표 0~4회를 무작위로 결정합니다. 다음 날부터 매일 00시에 새로운 목표를 정합니다.";
 
   autoSignupUI.modalMessage.textContent = "";
   autoSignupUI.modal.hidden = false;
-  autoSignupUI.countInput.focus();
+  autoSignupUI.executeButton.focus();
 }
+
+/** 11. 자동생성 실행 */
+function startAutoSignup() {
+  if (autoSignupState.running) {
+    autoSignupUI.modalMessage.textContent =
+      "현재 생성 작업이 끝난 후 실행할 수 있습니다.";
+    return;
+  }
+
+  const now = Date.now();
+  const today = getAutoSignupDayKey(now);
+  const existing = autoSignupState.plan;
+
+  /** 같은 날 재실행해도 기존 목표와 실행 횟수 유지 */
+  if (existing?.dayKey === today) {
+    existing.enabled = true;
+  } else {
+    /** 최초 실행일만 즉시 시작 */
+    autoSignupState.plan = createAutoSignupDailyPlan(
+      now,
+      !existing
+    );
+  }
+
+  autoSignupState.lastResult = "";
+
+  saveAutoSignupPlan();
+  closeAutoSignupModal();
+  scheduleAutoSignup();
+}
+
 
 /** 15. 모달 닫기 */
 function closeAutoSignupModal() {
@@ -3252,63 +3495,7 @@ function closeAutoSignupModal() {
   autoSignupUI.openButton.focus();
 }
 
-/** 16. 실행 버튼 클릭 */
-function startAutoSignup() {
-  if (autoSignupState.running) {
-    autoSignupUI.modalMessage.textContent =
-      "현재 생성 작업이 끝난 후 설정할 수 있습니다.";
-    return;
-  }
 
-  syncAutoSignupDay();
-
-  const target = Number(autoSignupUI.countInput.value);
-  const maxTarget = Number(autoSignupUI.countInput.max);
-
-  if (
-    !Number.isInteger(target) ||
-    target < 1 ||
-    target > maxTarget
-  ) {
-    autoSignupUI.modalMessage.textContent =
-      `하루 생성 개수는 1~${maxTarget}개로 설정하세요.`;
-    return;
-  }
-
-  const now = Date.now();
-  const existingPlan = autoSignupState.plan;
-  const today = getAutoSignupDayKey(now);
-
-  const sameDay = existingPlan?.dayKey === today;
-
-  const attempts = sameDay ? existingPlan.attempts : 0;
-  const successes = sameDay ? existingPlan.successes : 0;
-  const lastAttemptAtMs =
-    sameDay ? existingPlan.lastAttemptAtMs : 0;
-
-  /** 같은 날 다시 실행해도 이미 사용한 횟수 유지 */
-  autoSignupState.plan = {
-    enabled: true,
-    target,
-    dayKey: today,
-    startOffsetMs: now - getAutoSignupDayStart(now),
-    attempts,
-    successes,
-    lastAttemptAtMs,
-    nextAtMs: Math.max(
-      now,
-      lastAttemptAtMs + AUTO_SIGNUP_INTERVAL_MS
-    ),
-  };
-
-  autoSignupState.lastResult = "";
-
-  saveAutoSignupPlan();
-  closeAutoSignupModal();
-
-  /** 즉시 첫 작업 예약 */
-  scheduleAutoSignup();
-}
 
 /** 17. 중지 버튼 클릭 */
 function stopAutoSignup() {

@@ -5,6 +5,7 @@
   const count = document.getElementById('commerceCount');
   const button = document.getElementById('commerceCollect');
   const status = document.getElementById('commerceStatus');
+  const proxy = document.getElementById('connectionTestProxy');
   const api = window.collectorApp;
   api?.onCommerceProgress?.(({ page, collected, requested }) => {
     status.textContent = page + '페이지 조회 중 · ' + requested + '개 중 ' + collected + '개 수집';
@@ -12,8 +13,14 @@
   form.addEventListener('submit', async event => {
     event.preventDefault();
     if (button.disabled) return;
-    const input = { accountId: account.value.trim(), password: password.value, count: count.valueAsNumber };
-    const controls = [account, password, count, button];
+    if (!proxy?.value) {
+      status.textContent = '위 접속 테스트에서 천유 커머스에 사용할 프록시를 먼저 선택하세요.';
+      proxy?.focus();
+      return;
+    }
+    const input = { accountId: account.value.trim(), password: password.value, count: count.valueAsNumber,
+      proxyProfileId: proxy.value };
+    const controls = [account, password, count, button, proxy];
     controls.forEach(control => { control.disabled = true; });
     status.textContent = '천유 커머스센터에 로그인 중…';
     try {

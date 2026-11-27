@@ -472,6 +472,8 @@ async function probeCheonyuCartStock(
               optionId: popupRow.optionId ?? item.optionId,
               submitOptionId: popupRow.submitOptionId ?? item.submitOptionId,
               hasOption: popupRow.hasOption ?? item.hasOption,
+              optionKind: popupRow.optionKind ?? item.optionKind,
+              optionClassificationReason: popupRow.optionClassificationReason ?? item.optionClassificationReason,
               productName: popupRow.productName || item.productName,
             };
           }
@@ -631,7 +633,7 @@ function createCheonyuPopupInventoryItems({
 
   for (const row of popupOptionRows) {
     const productId = String(row.productId || "");
-    if (!directProductIdSet.has(productId) || row.complete !== true) continue;
+    if (!directProductIdSet.has(productId) || row.complete !== true || row.optionKind === "unknown") continue;
 
     const product = productMap.get(productId) || {};
     const optionId = String(row.optionId ?? "0") || "0";
@@ -659,6 +661,7 @@ function createCheonyuPopupInventoryItems({
         "",
       optionText,
       hasOption: row.hasOption === true,
+      ...(row.optionKind && { optionKind: row.optionKind, optionClassificationReason: row.optionClassificationReason }),
       optionId,
       submitOptionId,
       requestedQty: Math.max(0, Math.trunc(Number(row.requestedQty) || 0)),

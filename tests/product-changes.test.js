@@ -32,7 +32,7 @@ function listItem(id, sold = false) {
     <input id="inPcheck" name="inPcheck" type="checkbox" value="${id}"></div></li>`;
 }
 function optionRow(id, stock) {
-  return `<tr id="inOptionTR"><td class="option_txt">옵션 ${id}</td><td>
+  return `<tr id="inOptionTR"><td class="option_txt">${id ? `옵션 ${id}` : "옵션없음"}</td><td>
     <input type="checkbox" id="optionCHKPOP" value="${id}"><input id="inOPcount" value="1">
     <input id="inOPMaxStock" value="${stock}"><input id="inOPidx" value="${id || 0}"></td></tr>`;
 }
@@ -60,7 +60,7 @@ function restockPage(rows, days, lastPage = 1) {
     window.setOption = () => window.fixtureSubmitted();
     window.closeCartIn = () => { document.querySelector('#popups').innerHTML = ''; };</script>`;
 }
-function fixture(handler, { getProbeIp = () => "192.0.2.1", onPopupTimeout } = {}) {
+function fixture(handler, { getProbeIp = () => "192.0.2.1", onPopupTimeout, onPopupOpened } = {}) {
   const requests = [], opened = [], unexpected = [], proxies = [];
   let submitted = 0;
   const browserType = { async launch(options) {
@@ -92,7 +92,10 @@ function fixture(handler, { getProbeIp = () => "192.0.2.1", onPopupTimeout } = {
         const ip = await getProbeIp(contextNo, opened, url);
         return { ok: () => true, json: async () => ({ ip }), dispose: async () => {} };
       };
-      await context.exposeFunction("fixtureOpened", id => opened.push(id));
+      await context.exposeFunction("fixtureOpened", id => {
+        opened.push(id);
+        onPopupOpened?.(id, contextNo);
+      });
       await context.exposeFunction("fixtureSubmitted", () => { submitted++; });
       let loggedIn = false;
       await context.route("**/*", async route => {
@@ -104,7 +107,7 @@ function fixture(handler, { getProbeIp = () => "192.0.2.1", onPopupTimeout } = {
         else if (!loggedIn) { unexpected.push(url.pathname); body = "로그인 필요"; }
         else if (url.pathname === "/") body = home;
         else if (url.pathname === "/mypage/index.html") body = mypage;
-        else body = handler(url);
+        else body = await handler(url, contextNo);
         if (body === undefined) { unexpected.push(url.pathname); body = "Unexpected request"; }
         await route.fulfill(typeof body === "string" ? { body, contentType: "text/html; charset=utf-8" } : body);
       });
@@ -121,15 +124,87 @@ async function archived(id) {
   return Object.values((await readProductArchive()).products).find(item => item.id === String(id) && item.sourceMall === "cheonyu");
 }
 function restockFixture(getPages, days = 30, options) {
-  return fixture(url => {
+  return fixture(async (url, contextNo) => {
     assert.equal(url.pathname, "/mypage/restock.html");
     assert.equal(url.searchParams.get("sort"), "recent");
     assert.equal(url.searchParams.get("keyword"), "");
     assert.equal(url.searchParams.get("days"), String(days));
-    const pages = getPages(url);
+    const pages = await getPages(url, contextNo);
     return restockPage(pages[Number(url.searchParams.get("page")) - 1], days, pages.length);
   }, options);
 }
+
+test("parallel restock assigns one page at a time and advances one cursor after ordered saves", async t => {
+  const cfg = config("restock30", { accountId: "parallel-restock-reference", navigationTimeoutMs: 10000 });
+  const workerCfg = config("restock30", { accountId: "parallel-restock-worker" });
+  const previous = [{ productId: "88100", restockedAt: "2026-11-09T00:00:00+09:00" }];
+  await commitRestockCursor(createRestockCheckpoint(await readRestockCursor(cfg), previous, new Date().toISOString()));
+  const pages = [
+    [{ id: 88101, date: "2026-11-10", options: [["88111", 12], ["88112", 0]] }],
+    [{ id: 88102, date: "2026-11-10" }, { id: 88101, date: "2026-11-10" }],
+    [{ id: 88100, date: "2026-11-09" }, { id: 88099, date: "2026-11-08" }],
+    [{ id: 88098, date: "2026-11-07" }],
+  ];
+  let pageOneLoads = 0;
+  const { promise: secondPageOpened, resolve: openSecondPage } = Promise.withResolvers();
+  t.after(openSecondPage);
+  const openedBy = [];
+  const site = restockFixture(async url => {
+    if (url.searchParams.get("page") === "1" && ++pageOneLoads === 2) await secondPageOpened;
+    return pages;
+  }, 30, { onPopupOpened(id, contextNo) {
+    openedBy.push([id, contextNo]);
+    if (id === "88102") openSecondPage();
+  } });
+  const savedPages = [];
+  const progress = [];
+  const result = await runCollection(cfg, { runId: "restock-parallel-ordered", browserType: site.browserType,
+    workerConfigs: [cfg, workerCfg], onProgress(event) {
+      if (event.savedCheckpoint) savedPages.push(event.savedCheckpoint.savedThroughPage);
+      if (event.workers) progress.push(event.workers);
+    } });
+  assert.deepEqual(openedBy, [["88102", 2], ["88101", 1]]);
+  assert.deepEqual(savedPages, [1, 2, 3]);
+  assert.deepEqual(result.payload.products.map(product => product.id), ["88101", "88102"]);
+  assert.equal(result.payload.summary.inventoryRowCount, 3);
+  assert.equal(result.payload.summary.pageRange.pageEnd, 3);
+  assert.equal(result.payload.summary.pageRange.stopReason, "restock-boundary");
+  assert.ok(!site.requests.some(url => url.searchParams.get("page") === "4"));
+  assert.ok(progress.flat().every(worker => worker.pageStart === worker.pageEnd));
+  assert.deepEqual(progress.at(-1).map(worker => worker.status), ["completed", "completed"]);
+  assert.equal(progress.at(-1).reduce((sum, worker) => sum + worker.completedPageCount, 0), 3);
+  const { cursor } = await readRestockCursor(cfg);
+  assert.equal(cursor.revision, 2);
+  assert.deepEqual(cursor.boundaryProductIds, ["88101", "88102"]);
+  assert.equal((await readRestockCursor(workerCfg)).cursor, null);
+  site.assertReadOnly();
+});
+
+test("parallel restock preserves saved pages but neither stores a mismatched page nor advances a cursor", async t => {
+  const cfg = config("restock30", { accountId: "parallel-mismatch-reference", navigationTimeoutMs: 10000 });
+  const workerCfg = config("restock30", { accountId: "parallel-mismatch-worker" });
+  const mismatchedProductBefore = await archived(88203);
+  const pages = [[{ id: 88201, date: "2026-11-10" }], [{ id: 88202, date: "2026-11-09" }]];
+  const { promise: firstPageSaved, resolve: releaseMismatch } = Promise.withResolvers();
+  t.after(releaseMismatch);
+  const site = restockFixture(async (url, contextNo) => {
+    if (contextNo !== 2 || url.searchParams.get("page") !== "2") return pages;
+    await firstPageSaved;
+    return [pages[0], [{ id: 88203, date: "2026-11-09" }]];
+  });
+  const runId = "restock-parallel-mismatch";
+  await assert.rejects(runCollection(cfg, { runId, browserType: site.browserType,
+    workerConfigs: [cfg, workerCfg], onProgress(event) {
+      if (event.savedCheckpoint?.savedThroughPage === 1) releaseMismatch();
+    } }), /2페이지 목록이 기준 목록과 다릅니다/);
+  const checkpoint = JSON.parse(fs.readFileSync(path.join(root, "cheonyu", runId, "general-checkpoint.json"), "utf8"));
+  assert.deepEqual(checkpoint.savedPages, [1]);
+  assert.equal((await readRestockCursor(cfg)).cursor, null);
+  assert.equal((await readRestockCursor(workerCfg)).cursor, null);
+  assert.ok(!site.opened.includes("88203"));
+  assert.deepEqual(await archived(88203), mismatchedProductBefore);
+  site.assertReadOnly();
+});
 
 test("restock retries an interrupted popup page without repeating the saved page or skipping its products", async () => {
   const cfg = config("restock30", { accountId: "restock-recovery-fixture" });
@@ -375,6 +450,96 @@ test("sold-out scans the full catalog and only changes existing products' sale s
   assert.equal(await archived(81999), undefined);
   assert.equal(site.opened.length, 0);
   site.assertReadOnly();
+});
+
+test("parallel sold-out keeps 10-page assignments disjoint and checkpoints each saved page", async t => {
+  const { collectParallelSoldOut } = require("../src/malls/cheonyu/parallel-sold-out");
+  const { createLifecycleConnection } = require("../src/malls/cheonyu/lifecycle-connection");
+  const lastPage = 23;
+  const site = fixture(url => {
+    assert.equal(url.pathname, "/product/list.html");
+    assert.equal(url.searchParams.get("cateIDX"), "-1");
+    const page = Number(url.searchParams.get("page"));
+    return logout + `<span id="ProductCount">${lastPage}</span><div id="sub_list"><ul>${listItem(83000 + page, page % 2 === 1)}</ul></div>
+      <div class="pagination"><a href="?page=${lastPage}&cateIDX=-1&listSize=1">끝</a></div>`;
+  });
+  const configForWorker = index => config("soldOut", { pageSize: 1, accountId: `worker-${index}` });
+  const browser = await site.browserType.launch({ headless: true });
+  t.after(() => browser.close());
+  const controllers = [0, 1].map(index => createLifecycleConnection(browser, configForWorker(index),
+    { label: `worker ${index}`, onProgress: () => {} }));
+  t.after(() => Promise.all(controllers.map(connection => connection.close())));
+  const progress = [], saved = [];
+  let archiveInProgress = false;
+  const result = await collectParallelSoldOut(controllers, configForWorker(0), {
+    onProgress: value => progress.push(value),
+    onCycleArchive: async ({ cycleNo, completedPages, products }) => {
+      assert.equal(archiveInProgress, false, "checkpoint writes overlap");
+      archiveInProgress = true;
+      await new Promise(resolve => setImmediate(resolve));
+      assert.deepEqual(completedPages, [cycleNo]);
+      if (cycleNo % 2 === 0) assert.deepEqual(products, []);
+      saved.push(cycleNo);
+      archiveInProgress = false;
+    },
+  });
+  const pages = Array.from({ length: lastPage }, (_, index) => index + 1);
+  assert.deepEqual(saved.toSorted((a, b) => a - b), pages);
+  assert.deepEqual(site.requests.filter(url => url.pathname === "/product/list.html")
+    .map(url => Number(url.searchParams.get("page"))).sort((a, b) => a - b), pages);
+  const assignments = new Set(progress.flatMap(({ workers }) => workers.filter(worker => worker.pageStart)
+    .map(worker => `${worker.pageStart}-${worker.pageEnd}`)));
+  assert.deepEqual([...assignments].sort(), ["1-10", "11-20", "21-23"]);
+  const final = progress.at(-1);
+  assert.ok(final.workers.every(worker => worker.status === "completed"));
+  assert.equal(final.workers.reduce((count, worker) => count + worker.completedPageCount, 0), lastPage);
+  assert.equal(result.summary.collectedProductCount, lastPage);
+  assert.equal(result.summary.soldOutProductCount, 12);
+  assert.equal(result.summary.pageRange.collectedPageCount, lastPage);
+  site.assertReadOnly();
+});
+
+test("parallel sold-out retains verified pages and stops after a worker is blocked", { timeout: 10000 }, async t => {
+  const { collectParallelSoldOut } = require("../src/malls/cheonyu/parallel-sold-out");
+  const { createLifecycleConnection } = require("../src/malls/cheonyu/lifecycle-connection");
+  const site = fixture(url => {
+    const page = Number(url.searchParams.get("page"));
+    if (page === 11) return { status: 429, body: "Fixture limit" };
+    return logout + `<span id="ProductCount">12</span><div id="sub_list"><ul>${listItem(83100 + page, true)}</ul></div>`;
+  });
+  const cfg = config("soldOut", { pageSize: 1 });
+  const browser = await site.browserType.launch({ headless: true });
+  const connections = [cfg, { ...cfg, accountId: "blocked-test-worker" }].map(workerConfig =>
+    createLifecycleConnection(browser, workerConfig, { label: "sold-out", onProgress: () => {} }));
+  t.after(async () => {
+    await Promise.all(connections.map(connection => connection.close()));
+    await browser.close();
+  });
+  const verified = Promise.withResolvers();
+  const blocked = Promise.withResolvers();
+  const [readFirst, readSecond] = connections.map(connection => connection.read);
+  connections[0].read = async (pageNo, ...args) => {
+    const result = await readFirst(pageNo, ...args);
+    if (pageNo === 2) {
+      verified.resolve();
+      await blocked.promise;
+    }
+    return result;
+  };
+  connections[1].read = async (...args) => {
+    await verified.promise;
+    return readSecond(...args);
+  };
+  const saved = [];
+  await assert.rejects(collectParallelSoldOut(connections, cfg, {
+    onProgress: ({ workers }) => {
+      if (workers[1].status === "failed") blocked.resolve();
+    },
+    onCycleArchive: ({ completedPages }) => saved.push(...completedPages),
+  }), { code: "SITE_ACCESS_BLOCKED", statusCode: 429 });
+  assert.deepEqual(saved, [1, 2]);
+  assert.deepEqual(site.requests.filter(url => url.pathname === "/product/list.html")
+    .map(url => Number(url.searchParams.get("page"))), [1, 2, 11]);
 });
 
 test("restock links, exact query filters, dates and scoped pagination are parsed", () => {

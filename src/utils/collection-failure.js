@@ -56,6 +56,11 @@ function classifyCollectionFailure(error) {
     };
   }
 
+  if (descriptions.some(item => item.code === "SITE_LOGIN_TIMEOUT")) {
+    return { kind: "site-login-timeout", code: "SITE_LOGIN_TIMEOUT", statusCode: null,
+      stopAutoRepeat: true, message: "60초 안에 천유 로그인을 확인하지 못해 자동 반복을 중단했습니다. 저장한 결과와 계정 상태를 확인하세요." };
+  }
+
   const loginDenied = descriptions.some(item => ["SITE_LOGIN_FAILED", "CHEONYU_LOGIN_REQUIRED"].includes(item.code) ||
     /천유닷컴 로그인 성공 확인에 실패했습니다|자동 프로그램으로는 로그인할 수 없습니다/.test(item.message));
   if (loginDenied) {
@@ -96,7 +101,7 @@ function classifyCollectionFailure(error) {
 }
 
 function isTerminalStickyConnectionError(error) {
-  return ["site-access-blocked", "proxy-authentication", "site-authentication", "cart-state", "proxy-connection-unverified"]
+  return ["site-access-blocked", "proxy-authentication", "site-authentication", "site-login-timeout", "cart-state", "proxy-connection-unverified"]
     .includes(classifyCollectionFailure(error).kind);
 }
 

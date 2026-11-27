@@ -4,24 +4,29 @@ const path = require("node:path");
 const vm = require("node:vm");
 const { test } = require("node:test");
 const { classifyCollectionFailure } = require("../src/utils/collection-failure");
+const { createHash } = require("node:crypto");
+const { getRetryAccounts, createRetryConfig, runWithAccountRetry } = require("../electron/collection-retry");
 
 const mainSource = fs.readFileSync(path.join(__dirname, "../electron/main.js"), "utf8");
 const start = mainSource.indexOf("async function executeCollection(");
 const source = mainSource.slice(start, mainSource.indexOf("/** 새 수집 작업", start));
 
-function fixture(collect, { loggerError = null } = {}) {
-  const run = { id: "fixture-run", startedAtMs: Date.now(), controller: new AbortController(), accountKey: "account", openAi: { apiKey: "test-api-secret" } };
-  const runStates = new Map([[run.id, { progress: {}, files: {}, status: "running" }]]);
+function fixture(collect, { loggerError = null, retryAccounts = [], workers } = {}) {
+  const run = { id: "fixture-run", startedAtMs: Date.now(), controller: new AbortController(), accountKey: "account", openAi: { apiKey: "test-api-secret" }, safeInput: { retryAccounts }, workers };
+  const runStates = new Map([[run.id, { progress: {}, files: {}, status: "running",
+    request: { workerAccounts: workers?.map(worker => worker.config.accountName || worker.config.accountId) } }]]);
   const activeRuns = new Map([[run.id, run]]);
   const runResults = new Map();
-  const collectionAccountLocks = new Map([[run.accountKey, {}]]);
+  const collectionAccountLocks = new Map([[run.accountKey, {}], ...(workers || []).map(worker => [worker.accountKey, {}])]);
   const events = [];
   let options;
   let wrapped = false;
   let flushed = false;
   let notified = 0;
   const sandbox = {
-    path, console, Date, classifyCollectionFailure,
+    path, console, Date, classifyCollectionFailure, createHash, getRetryAccounts, createRetryConfig,
+    runWithAccountRetry: options => runWithAccountRetry({ ...options, wait: async () => {} }),
+    process: { env: {} }, cartAccountLocks: new Map(), activeCartUpload: null,
     environmentInfo: { userDataDir: path.resolve("fixture-user-data") },
     app: { getPath() { throw new Error("should use loaded environment user directory"); } },
     activeRuns, runStates, runResults, collectionAccountLocks,
@@ -47,6 +52,10 @@ function fixture(collect, { loggerError = null } = {}) {
   };
   vm.createContext(sandbox);
   vm.runInContext(source, sandbox);
+  for (const name of ["createAccountLockKey", "lockCollectionAccount", "findActiveRunByAccountKey",
+    "createProxySlotLockKey", "findActiveRunByProxySlotKey", "createPublicRunRequest"]) {
+    vm.runInContext(mainSource.match(new RegExp(`^function ${name}\\([^]*?^\\}`, "m"))[0], sandbox);
+  }
   return {
     run: () => sandbox.executeCollection(run, {
       mall: "cheonyu", accountId: "test-account", accountPw: "test-password",
@@ -57,6 +66,77 @@ function fixture(collect, { loggerError = null } = {}) {
     inspect: () => ({ options, wrapped, flushed, notified, events, activeRuns, collectionAccountLocks, runResults }),
   };
 }
+
+test("parallel login timeout chooses an idle account without replaying saved pages", async () => {
+  const workers = ["first", "busy"].map(id => ({ accountKey: `cheonyu:login:${id}`, safeInput: {},
+    config: { mall: "cheonyu", accountId: id, accountPw: `${id}-secret`, accountName: id,
+      collectionKind: "changes", changeType: "restock30" } }));
+  const directory = path.resolve("group-timeout-results");
+  const timeout = Object.assign(new Error("login exceeded 60 seconds"), { code: "SITE_LOGIN_TIMEOUT" });
+  let calls = 0;
+  const app = fixture(async (_, { onWorkerLoginTimeout, workerConfigs, onProgress }) => {
+    calls++;
+    onProgress({ savedCheckpoint: { outputDirectory: directory, files: { result: path.join(directory, "result.json") }, savedPages: [1] } });
+    const next = await onWorkerLoginTimeout(0, timeout);
+    assert.equal(next.accountId, "spare");
+    assert.equal(next.changeType, "restock30");
+    assert.equal(workerConfigs[0].accountId, "spare");
+    assert.equal(workerConfigs[1].accountId, "busy");
+    assert.equal(app.inspect().collectionAccountLocks.has("cheonyu:login:first"), false);
+    assert.equal(app.inspect().collectionAccountLocks.has("cheonyu:login:spare"), true);
+    assert.equal(app.inspect().collectionAccountLocks.has("cheonyu:login:busy"), true);
+    assert.equal(app.state().request.workerAccounts[0], "Spare account");
+    assert.equal(app.state().progress.savedCheckpoint.savedPages[0], 1);
+    return { files: { inventory: path.join(directory, "inventory.csv") }, payload: { summary: {} } };
+  }, { workers, retryAccounts: [
+    { accountId: "first", accountPw: "first-secret" },
+    { accountId: "busy", accountPw: "busy-secret" },
+    { accountId: "spare", accountPw: "spare-secret", accountName: "Spare account" },
+  ] });
+  // Exclude the fixture's .env-like initial account from this test's candidate pool.
+  app.inspect().collectionAccountLocks.set("cheonyu:login:test-account", {});
+  await app.run();
+  assert.equal(calls, 1);
+  assert.equal(app.state().status, "completed");
+  assert.equal(app.state().retryHistory.length, 1);
+  assert.equal(app.state().retryHistory[0].outputDirectory, directory);
+  assert.ok(app.inspect().options.secrets.includes("spare-secret"));
+  assert.equal(app.inspect().collectionAccountLocks.size, 2, "only unrelated fixture leases remain");
+});
+
+test("parallel login timeout fails clearly when all other accounts are in use", async () => {
+  const workers = ["test-account", "busy"].map(id => ({ accountKey: `cheonyu:login:${id}`, safeInput: {},
+    config: { mall: "cheonyu", accountId: id, accountPw: `${id}-secret` } }));
+  const app = fixture(async (_, { onWorkerLoginTimeout }) => {
+    await onWorkerLoginTimeout(0, Object.assign(new Error("login exceeded 60 seconds"), { code: "SITE_LOGIN_TIMEOUT" }));
+  }, { workers, retryAccounts: [{ accountId: "busy", accountPw: "busy-secret" }] });
+  await app.run();
+  assert.equal(app.state().status, "failed");
+  assert.equal(app.state().failure.code, "SITE_LOGIN_TIMEOUT");
+  assert.equal(app.state().failure.stopAutoRepeat, true);
+  assert.match(app.state().error, /미사용 계정이 없습니다/);
+});
+
+test("one failed product-change group preserves pages and releases every selected account", async () => {
+  const workers = ["account", "secondary"].map(accountKey => ({ accountKey,
+    config: { accountId: accountKey, accountPw: `${accountKey}-secret` } }));
+  const directory = path.resolve("fixture-group-results");
+  let calls = 0;
+  const app = fixture(async (_, { workerConfigs, onProgress }) => {
+    calls++;
+    assert.deepEqual(Array.from(workerConfigs, worker => worker.accountId), ["account", "secondary"]);
+    onProgress({ savedCheckpoint: { outputDirectory: directory, files: { result: path.join(directory, "result.json") }, savedPages: [1, 11] } });
+    throw Object.assign(new Error("HTTP 403"), { code: "SITE_ACCESS_BLOCKED" });
+  }, { workers });
+  await app.run();
+  assert.equal(calls, 1);
+  assert.equal(app.state().status, "failed");
+  assert.equal(app.state().failure.stopAutoRepeat, true);
+  assert.equal(app.state().outputDirectory, directory);
+  assert.deepEqual(app.state().progress.savedCheckpoint.savedPages, [1, 11]);
+  assert.equal(app.inspect().collectionAccountLocks.size, 0);
+  assert.ok(app.inspect().options.secrets.includes("secondary-secret"));
+});
 
 test("installed-run failure preserves durable page checkpoint and diagnostic path", async () => {
   const directory = path.resolve("fixture-results");
@@ -73,7 +153,8 @@ test("installed-run failure preserves durable page checkpoint and diagnostic pat
   assert.equal(state.outputDirectory, directory);
   assert.equal(state.files.details.available, true);
   assert.equal(state.progress.savedCheckpoint.savedThroughPage, 3);
-  assert.equal(state.error, "fixture page 4 failure");
+  assert.match(state.error, /재시도할 다른 계정이 없습니다/);
+  assert.equal(state.retryHistory[0].error, "fixture page 4 failure");
   assert.equal(path.dirname(state.diagnosticLogPath), path.join(path.resolve("fixture-user-data"), "collection-diagnostics"));
   assert.equal(info.wrapped, true);
   assert.equal(info.flushed, true);
@@ -149,8 +230,52 @@ test("site access and tunnel failures reach the renderer with an automatic-repea
     await app.run();
     assert.equal(app.state().status, "failed");
     assert.equal(app.state().failure.stopAutoRepeat, true);
-    assert.match(app.state().failure.message, /자동 반복을 중단/);
+    assert.equal(app.state().failure.code, "ACCOUNT_RETRY_EXHAUSTED");
+    assert.match(app.state().failure.message, /재시도할 다른 계정이 없습니다/);
     assert.equal(app.inspect().events.at(-1).details.failure.stopAutoRepeat, true);
     assert.equal(app.inspect().notified, 0);
   }
+});
+
+test("main retries access failure under the same run and preserves each attempt's checkpoint", async () => {
+  const calls = [];
+  const firstDir = path.resolve("attempt-one");
+  const finalDir = path.resolve("attempt-two");
+  const app = fixture(async (config, { runId, onProgress }) => {
+    calls.push({ account: config.accountId, runId });
+    if (calls.length === 1) {
+      onProgress({ savedCheckpoint: { outputDirectory: firstDir, files: { details: path.join(firstDir, "details.csv") } } });
+      throw Object.assign(new Error("HTTP 403"), { statusCode: 403 });
+    }
+    onProgress({ savedCheckpoint: { outputDirectory: finalDir, files: { result: path.join(finalDir, "result.json") } } });
+    return { files: { inventory: path.join(finalDir, "inventory.csv") }, payload: { summary: {} } };
+  }, { retryAccounts: [{ accountId: "spare-member", accountPw: "spare-secret", accountName: "예비 계정", localCredentialId: "spare" }] });
+  await app.run();
+  assert.deepEqual(calls, [{ account: "test-account", runId: "fixture-run" }, { account: "spare-member", runId: "fixture-run-retry-1" }]);
+  assert.equal(app.state().status, "completed");
+  assert.equal(app.state().request.accountName, "예비 계정");
+  assert.equal(app.state().request.localCredentialId, "spare");
+  assert.equal(app.state().retryHistory[0].outputDirectory, firstDir);
+  assert.equal(app.state().outputDirectory, finalDir);
+  assert.equal(app.state().files.details.available, false);
+  assert.equal(app.inspect().notified, 1);
+  assert.ok(app.inspect().options.secrets.includes("spare-secret"));
+  assert.equal(JSON.stringify(app.state()).includes("spare-secret"), false);
+  assert.equal(app.inspect().collectionAccountLocks.size, 0);
+});
+
+test("failed replacement before its first save keeps the earlier result without claiming a new checkpoint", async () => {
+  let attempts = 0;
+  const directory = path.resolve("saved-before-retry");
+  const app = fixture(async (_, { onProgress }) => {
+    if (++attempts === 1) onProgress({ savedCheckpoint: { outputDirectory: directory, files: { details: path.join(directory, "details.csv") } } });
+    throw new Error("connection failed");
+  }, { retryAccounts: [{ accountId: "spare-member", accountPw: "spare-secret" }] });
+  await app.run();
+  assert.equal(attempts, 2);
+  assert.equal(app.state().status, "failed");
+  assert.equal(app.state().outputDirectory, directory);
+  assert.equal(app.state().retryHistory[0].outputDirectory, directory);
+  assert.equal(app.state().retryHistory[1].outputDirectory, "");
+  assert.equal(app.state().failure.stopAutoRepeat, true);
 });

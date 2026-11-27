@@ -2,6 +2,7 @@
 // 목적: 천유 상품 상세 페이지에서 카테고리·특별상품 마크·이미지·가격·옵션·스펙을 추출하고 상세정보 수집을 실행한다.
 
 const cheerio = require("cheerio");
+const { classifyCheonyuOptionRows, isExplicitNoOptionName, parseObservedCheonyuStock } = require("./option-classification");
 const { describeDiagnosticContext } = require("../../utils/collection-diagnostics");
 const { toAbsoluteUrl, pickByIncludes } = require("../shared/parsing");
 const { normalizeCategoryId } = require("../../utils/product-schema");
@@ -309,18 +310,26 @@ function parseSpecRows($, selector) {
 }
 
 /** 상세페이지의 낱개 옵션 ID와 이름을 수집한다. */
-function parseDetailOptions($) {
+function parseDetailOptions($, product) {
   const options = [];
   const seenIds = new Set();
+  const controls = $(".option_wrap input[id='optionCHK'], #opSelectedList input[id='optionCHK']");
 
-  $(".option_wrap input[id='optionCHK'], #opSelectedList input[id='optionCHK']").each((_, input) => {
+  controls.each((_, input) => {
     const item = $(input);
     const optionId = normalizeWhitespace(item.attr("value"));
-    if (!/^\d+$/.test(optionId) || !/[1-9]/.test(optionId) || seenIds.has(optionId)) return;
-    const optionName =
+    if (seenIds.has(optionId)) return;
+    const namedOption =
       normalizeWhitespace(item.closest("tr").find(".option_txt").first().text()) ||
-      normalizeWhitespace(item.attr("title")) ||
-      normalizeWhitespace(item.closest("label").text());
+      normalizeWhitespace(item.attr("title"));
+    // Some single products render this marker in an ordinary cell or label.
+    // Check complete text nodes/cells, never a substring of a product name.
+    const surrounding = item.closest("tr").add(item.closest("label"));
+    const explicitDefault = surrounding.find("td, th, label, span").add(surrounding).toArray()
+      .some(element => isExplicitNoOptionName($(element).text()) || $(element).contents().toArray()
+        .some(node => node.type === "text" && isExplicitNoOptionName($(node).text())));
+    const optionName = namedOption || (explicitDefault ? "옵션없음" : normalizeWhitespace(item.closest("label").text()));
+    if ((!/^\d+$/.test(optionId) || !/[1-9]/.test(optionId)) && !isExplicitNoOptionName(optionName)) return;
 
     seenIds.add(optionId);
     options.push({
@@ -333,7 +342,11 @@ function parseDetailOptions($) {
     });
   });
 
-  return options;
+  return classifyCheonyuOptionRows(options, {
+    hasOptionBadge: product?.hasOptionHint === true || $("#productView img[src*='/btn_option.gif']").length > 0,
+    hasOptionControls: controls.length > 0 || $("#productView #opSelectedList, #productView .option_wrap table")
+      .filter((_, table) => !$(table).find("input[id='optionCHKAdd']").length).length > 0,
+  });
 }
 
 /** 마이3PL 비용 안내 table을 파싱한다. */
@@ -584,6 +597,13 @@ function parseDetailHtml(html, product, config) {
   );
   const my3pl = parseMy3pl($);
   const packageInfo = parsePackageInfo(productName);
+  const optionClassification = parseDetailOptions($, product);
+  const representativeStockInputs = config.collectionKind === "newProducts"
+    ? $("#productView input#inMaxStock").filter((_, input) => !$(input).closest(".option_wrap, #opSelectedList").length)
+    : null;
+  const representativeStockQuantity = representativeStockInputs?.length === 1
+    ? parseObservedCheonyuStock(representativeStockInputs.attr("value"))
+    : null;
 
   return {
     sourceMall: config.mall,
@@ -624,7 +644,10 @@ function parseDetailHtml(html, product, config) {
     packageQty: packageInfo.packageQty,
     packageUnit: packageInfo.packageUnit,
     packageText: packageInfo.packageText,
-    detailOptions: JSON.stringify(parseDetailOptions($)),
+    detailOptions: JSON.stringify(optionClassification.options),
+    detailOptionKind: optionClassification.kind,
+    detailOptionReason: optionClassification.reason,
+    ...(representativeStockQuantity !== null ? { representativeStockQuantity } : {}),
     specRows,
 
     /** 백엔드 상품 이미지 구조의 원본 필드다. */

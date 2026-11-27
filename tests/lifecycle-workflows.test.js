@@ -39,10 +39,10 @@ function detail(id) {
     <div class="pdt_code"><div class="pdt_code_last"><strong>12,000</strong></div></div>
     <div id="tab_01"><img src="https://image1.cheonyu.com/image/product/detail.jpg"></div></div>`;
 }
-function browserFixture(handler, { beforeGoto, getProbeIp = () => "192.0.2.1" } = {}) {
-  const requests = [], contexts = [], pages = [], stockSelections = [];
+function browserFixture(handler, { beforeGoto, getProbeIp = () => "192.0.2.1", skipPopupCooldown = false } = {}) {
+  const requests = [], contexts = [], pages = [], stockSelections = [], popupCooldowns = [];
   let popupSubmissions = 0;
-  return { requests, contexts, stockSelections, get popupSubmissions() { return popupSubmissions; },
+  return { requests, contexts, pages, stockSelections, popupCooldowns, get popupSubmissions() { return popupSubmissions; },
     browserType: { async launch(options) {
       const browser = await chromium.launch(options);
       return { close: () => browser.close(), async newContext(options) {
@@ -57,6 +57,16 @@ function browserFixture(handler, { beforeGoto, getProbeIp = () => "192.0.2.1" } 
         await context.exposeFunction("fixtureStockSelection", ids => stockSelections.push(ids));
         context.on("page", page => {
           pages.push(page);
+          if (skipPopupCooldown) {
+            const waitForTimeout = page.waitForTimeout.bind(page);
+            page.waitForTimeout = async ms => {
+              if (ms === 30000) {
+                popupCooldowns.push(ms);
+                return;
+              }
+              await waitForTimeout(ms);
+            };
+          }
           if (beforeGoto) {
             const goto = page.goto.bind(page);
             page.goto = (url, options) => {
@@ -108,6 +118,15 @@ test("popular inventory requires a login and a positive whole product count", ()
     assert.throws(() => config("inventory", { ...popular, inventoryProductLimit: invalid }), /인기상품 수집 범위/);
   }
   assert.equal(config("inventory", { inventoryBest: "snack" }).inventoryBest, "snack");
+});
+
+test("popular inventory rejects rank offsets outside the safe integer range", () => {
+  const popular = { inventoryBest: "popular", inventoryProductLimit: 500 };
+  assert.equal(config("inventory", { ...popular, inventoryProductOffset: 0 }).inventoryProductOffset, 0);
+  assert.equal(config("inventory", { ...popular, inventoryProductOffset: 500 }).inventoryProductOffset, 500);
+  for (const invalid of [-1, 1.5, Infinity, Number.MAX_SAFE_INTEGER, Number.MAX_SAFE_INTEGER + 1]) {
+    assert.throws(() => config("inventory", { ...popular, inventoryProductOffset: invalid }));
+  }
 });
 
 test("months use Seoul calendar boundaries, and entry links and pagination stay within the requested scope", () => {
@@ -211,7 +230,7 @@ test("empty months complete, repeated pages and HTTP blocks fail, and cancellati
 });
 
 function popupRow(optionId, stock) {
-  return `<tr id="inOptionTR"><td class="option_txt">옵션 ${optionId}</td><td>
+  return `<tr id="inOptionTR"><td class="option_txt">${optionId ? `옵션 ${optionId}` : "옵션없음"}</td><td>
     <input type="checkbox" id="optionCHKPOP" value="${optionId}"><input id="inOPcount" value="1">
     <input id="inOPMaxStock" value="${stock}"><input id="inOPidx" value="${optionId || 0}"></td></tr>`;
 }
@@ -240,27 +259,29 @@ function memberFixture(best, html = bestPage(), options) {
 
 const popularCatalog = { path: "/product/list.html" };
 
-function popularPage(products, lastPage, extraPagination = "") {
-  const cartPopups = Object.fromEntries(products.filter(({ sold }) => !sold).map(({ id, stock }) => [id,
+function popularPage(products, lastPage, extraPagination = "", { maxPopupProducts = products.length, leavePopupOpen = false } = {}) {
+  const cartPopups = Object.fromEntries(products.filter(({ sold }) => !sold).map(({ id, stock, options }) => [id,
     `<div class="many_add" data-product-id="${id}"><div class="subject"><p>상품 ${id}</p></div>
-      <table id="opSelectedList"><tbody>${popupRow("", stock)}</tbody></table></div>`,
+      <table id="opSelectedList"><tbody>${options ? options.map(([id, stock]) => popupRow(id, stock)).join("") : popupRow("", stock)}</tbody></table></div>`,
   ]));
   const cards = products.map(({ id, sold, omitCheckbox }) => {
     const html = product(id, sold);
     return omitCheckbox ? html.replace(/<input name="inPcheck"[^>]*>/, "") : html;
   });
+  const popup = leavePopupOpen ? '<div id="popupContact"><div id="popups" class="many_add_wrap"></div></div>'
+    : '<div id="popups"></div>';
   return logout + `<div id="sub_list"><ul>${cards.join("")}</ul>
     <div class="pagination"><a href="?page=${lastPage}">끝</a>${extraPagination}</div></div>
-    <button class="all_add_btn" onclick="openStockPopup()">장바구니 일괄담기</button><div id="popups"></div>
+    <button class="all_add_btn" onclick="openStockPopup()">장바구니 일괄담기</button>${popup}
     <script>
       const cartPopups = ${JSON.stringify(cartPopups)};
       function openStockPopup() {
         const ids = Array.from(document.querySelectorAll('[name=inPcheck]:checked'), checkbox => checkbox.value);
         window.fixtureStockSelection(ids);
-        document.querySelector('#popups').innerHTML = ids.map(id => cartPopups[id]).join('');
+        document.querySelector('#popups').innerHTML = ids.slice(0, ${maxPopupProducts}).map(id => cartPopups[id]).join('');
       }
       window.setOption = () => window.fixtureCartSubmission();
-      window.closeCartIn = () => { document.querySelector('#popups').innerHTML = ''; };
+      window.closeCartIn = () => { if (!${leavePopupOpen}) document.querySelector('#popups').innerHTML = ''; };
     </script>`;
 }
 
@@ -275,24 +296,130 @@ function catalogPageNumbers(fixture) {
 }
 
 test("popular inventory preserves rank and selects exactly the requested products across pages", async () => {
+  const archived = [];
   const fixture = memberFixture(popularCatalog, url => {
     const page = Number(url.searchParams.get("page"));
     const pages = [
-      [{ id: 74209, stock: 12 }, { id: 74203, stock: 7 }],
-      [{ id: 74203, stock: 7 }, { id: 74201, stock: 5 }, { id: 74205, stock: 18 }],
+      [{ id: 74209, options: [["11", 12], ["12", 0]] }, { id: 74203, stock: 7 }],
+      [{ id: 74203, stock: 7 }, { id: 74201, stock: 5 }, { id: 74205, stock: 0 },
+        { id: 74207, sold: true }, { id: 74206, stock: 18 }],
       [{ id: 74211, stock: 11 }],
     ];
     return popularPage(pages[page - 1], pages.length);
   });
-  const result = await runCollection(config("inventory", { inventoryBest: "popular", inventoryProductLimit: 3,
-    pageStart: 6, pageEnd: 8, pageOrder: "reverse" }), { runId: "popular-ranked", browserType: fixture.browserType });
+  const result = await runCollection(config("inventory", { inventoryBest: "popular", inventoryProductLimit: 5,
+    pageStart: 6, pageEnd: 8, pageOrder: "reverse" }), { runId: "popular-ranked", browserType: fixture.browserType,
+    onProgress(progress) { if (progress.stage === "cycle-archived") archived.push(progress); } });
   assert.deepEqual(catalogPageNumbers(fixture), [1, 2]);
-  assert.deepEqual(fixture.stockSelections, [["74209", "74203"], ["74201"]]);
+  assert.deepEqual(fixture.stockSelections, [["74209", "74203"], ["74201", "74205"]]);
   assert.deepEqual(result.payload.products.map(product => [product.id, product.stockQuantity]),
-    [["74209", 12], ["74203", 7], ["74201", 5]]);
-  assert.equal(result.payload.summary.collectedProductCount, 3);
+    [["74209", 12], ["74203", 7], ["74201", 5], ["74205", 0], ["74207", null]]);
+  assert.equal(result.payload.summary.collectedProductCount, 5);
+  const counts = ({ inventoryRowCount, targetProductCount, soldOutProductCount }) =>
+    [inventoryRowCount, targetProductCount, soldOutProductCount];
+  assert.deepEqual(archived.map(counts), [[3, 2, 0], [5, 3, 2]]);
+  assert.deepEqual(counts(result.payload.summary), [5, 3, 2]);
+  assert.equal(fs.readFileSync(result.files.inventory, "utf8").trimEnd().split("\n").length - 1, 5);
   assert.equal(fixture.requests.filter(url => url.pathname === "/member/loginResult.html").length, 1);
   assert.match(fixture.contexts[0].proxy.username, /sessionduration-60$/);
+});
+
+test("popular inventory runs disjoint rank intervals concurrently across a shared page", async () => {
+  const idStart = 76000;
+  const inStock = new Set([1, 100, 101, 102, 200, 201, 202, 203]);
+  const catalog = Array.from({ length: 203 }, (_, index) => ({
+    id: idStart + index + 1, stock: 12, sold: !inStock.has(index + 1),
+  }));
+  // A duplicate card still occupies a position in the ranked list.
+  catalog[2] = { ...catalog[1], omitCheckbox: true };
+  const html = url => {
+    const page = Number(url.searchParams.get("page"));
+    return popularPage(catalog.slice((page - 1) * 100, page * 100), 3) + `<span id="ProductCount">${catalog.length}</span>`;
+  };
+  const offsets = [0, 101];
+  const limit = 101;
+  const fixtures = offsets.map(() => memberFixture(popularCatalog, html));
+  const results = await Promise.all(fixtures.map(({ browserType }, index) => runCollection(config("inventory", {
+    inventoryBest: "popular", inventoryProductOffset: offsets[index], inventoryProductLimit: limit,
+    accountId: `ranked-member-${index + 1}`,
+  }), { runId: `popular-shard-${index + 1}`, browserType })));
+
+  for (const [index, offset] of offsets.entries()) {
+    const result = results[index];
+    const fixture = fixtures[index];
+    const interval = catalog.slice(offset, offset + limit);
+    const expected = Array.from(new Map(interval.map(product => [product.id, product])).values());
+    assert.deepEqual(result.payload.products.map(({ id }) => id), expected.map(({ id }) => String(id)));
+    assert.deepEqual(fixture.stockSelections.flat(), expected.filter(({ sold }) => !sold).map(({ id }) => String(id)));
+    assert.equal(result.payload.summary.inventoryProductOffset, offset);
+    assert.equal(result.payload.summary.inventoryProductLimit, limit);
+    assert.equal(result.payload.summary.collectedProductCount, expected.length);
+    assert.equal(fixture.contexts.length, 1);
+    assert.equal(fixture.requests.filter(url => url.pathname === "/member/loginResult.html").length, 1);
+    assert.equal(fixture.popupSubmissions, 0);
+    const saved = JSON.parse(fs.readFileSync(result.files.result, "utf8"));
+    assert.deepEqual(saved.map(({ id }) => id), expected.map(({ id }) => String(id)));
+  }
+  assert.notEqual(results[0].files.result, results[1].files.result);
+});
+
+test("popular inventory uses the previous stock once, without changing rank bounds or exporting skipped products", async () => {
+  const { readPopularSurplus } = require("../src/utils/popular-surplus");
+  const lastPage = 11;
+  const fixture = memberFixture(popularCatalog, url => {
+    const page = Number(url.searchParams.get("page"));
+    const products = page === 1 ? [{ id: 79500, sold: true }]
+      : page === 10 ? [...Array.from({ length: 98 }, (_, i) => ({ id: 79000 + i, sold: true })),
+        { id: 79501, stock: 199 }, { id: 79502, options: [["11", 100], ["12", 100]] }]
+      : [{ id: 79503, stock: 100 }, { id: 79504, stock: 99 }, { id: 79505, sold: true }, { id: 79506, stock: 450 }];
+    return popularPage(products, lastPage) + '<span id="ProductCount">1004</span>';
+  });
+  const cfg = config("inventory", { inventoryBest: "popular", inventoryProductOffset: 998, inventoryProductLimit: 5 });
+  await runCollection(cfg, { runId: "popular-surplus-first", browserType: fixture.browserType });
+  const previous = await readPopularSurplus();
+  assert.equal(previous.has("79501"), false, "199 units at rank 999 are below the cutoff");
+  assert.equal(previous.get("79502").stockQuantity, 200, "rank 1000 uses the combined option stock");
+  assert.equal(previous.get("79503").stockQuantity, 100, "rank 1001 uses the lower cutoff");
+  assert.equal(previous.has("79504"), false);
+  fixture.stockSelections.length = 0;
+  fixture.requests.length = 0;
+  const counts = [];
+  const result = await runCollection({ ...cfg, excludePreviousSurplusStock: true }, {
+    runId: "popular-surplus-next", browserType: fixture.browserType, popularSurplusSnapshot: Promise.resolve(previous),
+    onProgress(progress) {
+      if (progress.stage === "cycle-archived") counts.push(progress.surplusExcludedProductCount);
+    },
+  });
+  assert.deepEqual(catalogPageNumbers(fixture), [1, 10, 11]);
+  assert.deepEqual(fixture.stockSelections, [["79501"], ["79504"]]);
+  assert.deepEqual(result.payload.products.map(product => product.id), ["79501", "79504", "79505"]);
+  assert.equal(result.payload.summary.collectedProductCount, 5);
+  assert.equal(result.payload.summary.targetProductCount, 2);
+  assert.equal(result.payload.summary.soldOutProductCount, 1);
+  assert.equal(result.payload.summary.surplusExcludedProductCount, 2);
+  assert.deepEqual(counts, [1, 2]);
+  for (const file of [result.files.result, result.files.inventory, result.files.products]) {
+    assert.doesNotMatch(fs.readFileSync(file, "utf8"), /79502|79503|79506/);
+  }
+  const remaining = await readPopularSurplus();
+  assert.equal(remaining.has("79502"), false);
+  assert.equal(remaining.has("79503"), false);
+});
+
+test("popular inventory beyond the end of the catalog completes without a stock lookup", async () => {
+  const fixture = memberFixture(popularCatalog, url => {
+    const cards = url.searchParams.get("page") === "1" ? [{ id: 76301, stock: 12 }] : [];
+    return popularPage(cards, 1) + '<span id="ProductCount">1</span>';
+  });
+  const result = await runCollection(config("inventory", {
+    inventoryBest: "popular", inventoryProductOffset: 500, inventoryProductLimit: 500,
+  }), { runId: "popular-shard-before-empty", browserType: fixture.browserType });
+  assert.equal(result.payload.summary.collectedProductCount, 0);
+  assert.equal(result.payload.summary.inventoryRowCount, 0);
+  assert.equal(result.payload.summary.soldOutProductCount, 0);
+  assert.equal(result.payload.summary.targetProductCount, 0);
+  assert.deepEqual(result.payload.products, []);
+  assert.deepEqual(fixture.stockSelections, []);
 });
 
 test("popular inventory stops at the last ranked page when fewer products exist", async () => {
@@ -307,6 +434,8 @@ test("popular inventory stops at the last ranked page when fewer products exist"
   assert.deepEqual(catalogPageNumbers(fixture), [1, 2]);
   assert.deepEqual(result.payload.products.map(product => [product.id, product.saleStatus]),
     [["74304", "SOLD_OUT"], ["74303", "SOLD_OUT"]]);
+  assert.equal(result.payload.summary.soldOutProductCount, 2);
+  assert.equal(result.payload.summary.targetProductCount, 0);
   assert.equal(fixture.stockSelections.length, 0);
 });
 
@@ -342,14 +471,81 @@ test("popular inventory preserves completed pages and stops when the site blocks
   }
 });
 
+test("popular inventory reduces partial popup retries to missing products in groups of five and one", async () => {
+  const products = Array.from({ length: 8 }, (_, index) => ({ id: 74111 + index, stock: 11 + index }));
+  const ids = products.map(({ id }) => String(id));
+  const fixture = memberFixture(popularCatalog, popularPage(products, 1, "", { maxPopupProducts: 1 }),
+    { skipPopupCooldown: true });
+  const cfg = { ...config("inventory", { inventoryBest: "popular", inventoryProductLimit: products.length }),
+    inventoryPopupWaitMs: 500 };
+  const runId = "popular-partial-recovery";
+  const result = await runCollection(cfg, { runId, browserType: fixture.browserType });
+  assert.deepEqual(fixture.stockSelections, [ids, ids.slice(1), ids.slice(2, 7), [ids[7]],
+    [ids[3]], [ids[4]], [ids[5]], [ids[6]]]);
+  assert.deepEqual(result.payload.products.map(({ id, stockQuantity }) => [id, stockQuantity]),
+    products.map(({ id, stock }) => [String(id), stock]));
+  const checkpoint = JSON.parse(fs.readFileSync(path.join(root, "cheonyu", runId, "general-checkpoint.json")));
+  assert.deepEqual(checkpoint.savedPages, [1]);
+  assert.deepEqual(fixture.popupCooldowns, [30000]);
+  assert.equal(fixture.pages.length, 2);
+  assert.equal(fixture.contexts.length, 1);
+  assert.equal(fixture.requests.filter(url => url.pathname === "/member/loginResult.html").length, 1);
+  assert.equal(fixture.popupSubmissions, 0);
+});
+
+test("popular inventory can recover a batch that opened no stock popup", async () => {
+  let catalogLoads = 0;
+  const products = [{ id: 74191, stock: 8 }, { id: 74192, stock: 4 }];
+  const fixture = memberFixture(popularCatalog,
+    () => popularPage(products, 1, "", { maxPopupProducts: catalogLoads++ === 0 ? 0 : products.length }),
+    { skipPopupCooldown: true });
+  const cfg = { ...config("inventory", { inventoryBest: "popular", inventoryProductLimit: products.length }),
+    inventoryPopupWaitMs: 500, optionPopupMaxAttempts: 2 };
+  const result = await runCollection(cfg, { runId: "popular-empty-popup-recovery", browserType: fixture.browserType });
+  assert.deepEqual(result.payload.products.map(({ id, stockQuantity }) => [id, stockQuantity]),
+    products.map(({ id, stock }) => [String(id), stock]));
+  assert.ok(fixture.stockSelections.length > 1);
+  assert.deepEqual(fixture.stockSelections.at(-1), products.map(({ id }) => String(id)));
+  assert.deepEqual(fixture.popupCooldowns, [30000]);
+  assert.equal(fixture.pages.length, 2);
+  assert.equal(fixture.contexts.length, 1);
+  assert.equal(fixture.popupSubmissions, 0);
+});
+
+test("popular inventory reloads a stale popup before checking the next batch", async () => {
+  let catalogLoads = 0;
+  const products = Array.from({ length: 6 }, (_, index) => ({ id: 74541 + index, stock: 21 + index }));
+  const ids = products.map(({ id }) => String(id));
+  const fixture = memberFixture(popularCatalog,
+    () => popularPage(products, 1, "", { leavePopupOpen: catalogLoads++ === 0 }));
+  const cfg = { ...config("inventory", { inventoryBest: "popular", inventoryProductLimit: products.length }),
+    inventoryPopupWaitMs: 500, bulkCartBatchSize: 5 };
+  const result = await runCollection(cfg, { runId: "popular-stale-popup", browserType: fixture.browserType });
+  assert.deepEqual(catalogPageNumbers(fixture), [1, 1]);
+  assert.deepEqual(fixture.stockSelections, [ids.slice(0, 5), ids.slice(5)]);
+  assert.deepEqual(result.payload.products.map(({ id, stockQuantity }) => [id, stockQuantity]),
+    products.map(({ id, stock }) => [String(id), stock]));
+  assert.equal(fixture.contexts.length, 1);
+  assert.equal(fixture.popupSubmissions, 0);
+});
+
 test("popular inventory saves verified stock without checkpointing a page with missing stock", async () => {
+  const archived = [];
   const fixture = memberFixture(popularCatalog, url => url.searchParams.get("page") === "1"
     ? popularPage([{ id: 74494, sold: true }], 3)
-    : popularPage([{ id: 74493, stock: 8 }, { id: 74492, stock: "" }], 3));
+    : popularPage([{ id: 74493, stock: 8 }, { id: 74492, stock: "" }], 3), { skipPopupCooldown: true });
   const runId = "popular-partial-page";
-  const cfg = { ...config("inventory", { inventoryBest: "popular", inventoryProductLimit: 3 }), inventoryPopupWaitMs: 500 };
-  await assert.rejects(runCollection(cfg, { runId, browserType: fixture.browserType }), /재고를 확인하지 못했습니다 \(74492\)/);
-  assert.deepEqual(catalogPageNumbers(fixture), [1, 2]);
+  const cfg = { ...config("inventory", { inventoryBest: "popular", inventoryProductLimit: 3 }),
+    inventoryPopupWaitMs: 500, optionPopupMaxAttempts: 2 };
+  await assert.rejects(runCollection(cfg, { runId, browserType: fixture.browserType,
+    onProgress(progress) { if (progress.stage === "cycle-archived") archived.push(progress); } }),
+  /재고를 확인하지 못했습니다 \(74492\)/);
+  const pages = catalogPageNumbers(fixture);
+  assert.equal(pages[0], 1);
+  assert.ok(pages.length > 2 && pages.slice(1).every(page => page === 2));
+  assert.deepEqual(fixture.stockSelections[0], ["74493", "74492"]);
+  assert.ok(fixture.stockSelections.length > 1 && fixture.stockSelections.slice(1).every(ids =>
+    ids.length === 1 && ids[0] === "74492"));
   const output = path.join(root, "cheonyu", runId);
   const checkpoint = JSON.parse(fs.readFileSync(path.join(output, "general-checkpoint.json")));
   assert.equal(checkpoint.savedThroughPage, 1);
@@ -358,6 +554,9 @@ test("popular inventory saves verified stock without checkpointing a page with m
   assert.deepEqual(partial.map(product => product.id), ["74494", "74493"]);
   assert.equal(partial[0].saleStatus, "SOLD_OUT");
   assert.equal(partial[1].stockQuantity, 8);
+  assert.equal(archived.at(-1).inventoryRowCount, 1);
+  assert.equal(archived.at(-1).targetProductCount, 1);
+  assert.equal(archived.at(-1).soldOutProductCount, 1);
 });
 
 test("popular inventory retries the unfinished page after a verified temporary proxy fault", async () => {
@@ -381,6 +580,50 @@ test("popular inventory retries the unfinished page after a verified temporary p
   assert.deepEqual(attemptedPages, [[1, 1], [1, 2], [2, 2]]);
   assert.deepEqual(saved, [[1, "74479"], [2, "74478"]]);
   assert.deepEqual(result.products.map(product => product.productId), ["74479", "74478"]);
+});
+
+test("lifecycle login timeout closes its context before acquiring another account and retries the assigned page", async t => {
+  const { createLifecycleConnection } = require("../src/malls/cheonyu/lifecycle-connection");
+  const timeout = Object.assign(new Error("fixture login deadline"), { code: "SITE_LOGIN_TIMEOUT" });
+  const first = config("inventory", { accountId: "timed-out-member" });
+  const replacement = config("inventory", { accountId: "idle-member" });
+  const posts = [];
+  const site = browserFixture((url, request) => {
+    if (url.pathname === "/member/login.html") return '<form method="post" action="/member/loginResult.html"><input name="inMID"><input name="inMPW" type="password"><button type="submit">로그인</button></form>';
+    if (url.pathname === "/member/loginResult.html") {
+      posts.push(new URLSearchParams(request.postData()).get("inMID"));
+      return logout;
+    }
+    if (url.pathname === "/") return logout + home;
+    throw new Error("Unexpected request " + url.pathname);
+  }, { beforeGoto(url, contextNo) {
+    if (contextNo === 1 && url.pathname === "/member/login.html") throw timeout;
+  } });
+  const browser = await site.browserType.launch({ headless: true });
+  t.after(() => browser.close());
+  let handoffs = 0;
+  const connection = createLifecycleConnection(browser, first, {
+    label: "fixture inventory", onProgress() {},
+    async onLoginTimeout(error) {
+      assert.equal(error, timeout);
+      assert.ok(site.pages[0].isClosed(), "release the old session before acquiring another account");
+      handoffs++;
+      return replacement;
+    },
+  });
+  t.after(() => connection.close());
+  let operations = 0;
+  const result = await connection.read(7, async current => {
+    operations++;
+    assert.match(current.home, /로그아웃/);
+    return "page-seven-inventory";
+  });
+  assert.equal(result, "page-seven-inventory");
+  assert.equal(handoffs, 1);
+  assert.equal(operations, 1, "unfinished page work runs only in the replacement session");
+  assert.equal(site.contexts.length, 2);
+  assert.deepEqual(posts, ["idle-member"], "the timed-out session cannot post credentials later");
+  assert.equal(site.contexts[1].proxy.username, replacement.proxy.username);
 });
 
 test("best inventory resumes the unfinished page after a verified tunnel fault and stops on CONNECT 407", async () => {

@@ -23,9 +23,19 @@ test('상품 URL만 허용하고 중복 ID·다른 호스트·인증·HTTP·임�
   assert.equal(productUrl('93060').id, '93060');
   for (const url of ['https://evil.test/product/view.html?qIDX=1', 'http://www.cheonyu.com/product/view.html?qIDX=1', 'https://www.cheonyu.com/product/view.html?qIDX=1&qIDX=2', 'https://x:y@www.cheonyu.com/product/view.html?qIDX=1', 'https://www.cheonyu.com/member/login.html?qIDX=1', '0']) assert.throws(() => productUrl(url));
 });
+
+test('프록시 없이는 HTML 요청·브라우저·진단 파일 작업을 시작하지 않는다', async (t) => {
+  let calls = 0;
+  const f = await fixture(t, async () => { calls++; });
+  await assert.rejects(f.tester.run({ url: '93060' }), /프록시/);
+  assert.equal(calls, 0);
+  await assert.rejects(requestHtml(productUrl('93060').url), /프록시/);
+  await assert.rejects(browserSample(productUrl('93060')), /프록시/);
+  assert.deepEqual(await fs.readdir(f.directory), [path.basename(f.file)]);
+});
 test('기존 파서로 HTML 정보를 추출하고 누락·범위 밖을 구분하며 아카이브는 수정하지 않는다', async (t) => {
   const f = await fixture(t);
-  const result = await f.tester.run({ url: '93060' });
+  const result = await f.tester.run({ url: '93060', proxyProfileId: 'p1' });
   assert.equal(result.success, true); assert.equal(result.product.nameKo, '원본 상품'); assert.equal(result.product.barcode, '8801234567890');
   assert.equal(result.comparison.find((r) => r.field === 'category').status, 'missing');
   assert.equal(result.comparison.find((r) => r.field === 'nameKo').status, 'same');
@@ -38,7 +48,7 @@ test('기존 파서로 HTML 정보를 추출하고 누락·범위 밖을 구분�
 test('200 로그인 응답·다른 상품·403·연결 실패는 누락 비교나 브라우저 재요청으로 진행하지 않는다', async (t) => {
   for (const response of [{ statusCode: 200, html: '<input type="password">' }, { statusCode: 200, html: html.replace('93060', '93061') }, { statusCode: 403, html }, { statusCode: null, html: '', error: 'CONNECT 502' }]) {
     let called = 0; const f = await fixture(t, async () => response, async () => { called++; });
-    const result = await f.tester.run({ url: '93060', compareBrowser: true });
+    const result = await f.tester.run({ url: '93060', proxyProfileId: 'p1', compareBrowser: true });
     assert.equal(result.success, false); assert.equal(result.comparison, null); assert.equal(called, 0); assert.equal(result.browser.available, false);
   }
 });
@@ -57,26 +67,26 @@ test('브라우저 비교는 명시적 선택만 실행하고 같은 프록시·
 test('중복 실행·앱 종료를 처리하며 요청 오류 후에도 다음 테스트를 실행할 수 있다', async (t) => {
   let release; const wait = new Promise((resolve) => { release = resolve; });
   const f = await fixture(t, async () => { await wait; throw new Error('fixture request failed'); });
-  const pending = f.tester.run({ url: '93060' });
-  await assert.rejects(f.tester.run({ url: '93060' }), /진행 중/); release();
-  assert.equal((await pending).success, false); assert.equal((await f.tester.run({ url: '93060' })).success, false);
-  f.tester.close(); await assert.rejects(f.tester.run({ url: '93060' }), /종료/);
+  const pending = f.tester.run({ url: '93060', proxyProfileId: 'p1' });
+  await assert.rejects(f.tester.run({ url: '93060', proxyProfileId: 'p1' }), /진행 중/); release();
+  assert.equal((await pending).success, false); assert.equal((await f.tester.run({ url: '93060', proxyProfileId: 'p1' })).success, false);
+  f.tester.close(); await assert.rejects(f.tester.run({ url: '93060', proxyProfileId: 'p1' }), /종료/);
 });
 test('실제 curl 요청은 압축 본문 전송량을 측정하고 이미지·스크립트는 요청하지 않는다', async (t) => {
   const content = html + '<!--' + 'repeat '.repeat(2000) + '--><script src="/extra.js"></script>';
   const zipped = zlib.gzipSync(content); const requests = [];
-  const server = http.createServer((req, res) => { requests.push(req.url); res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Content-Encoding': 'gzip', 'Content-Length': zipped.length }); res.end(zipped); });
+  const server = http.createServer((req, res) => { requests.push(new URL(req.url, 'http://fixture.invalid').pathname); res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Content-Encoding': 'gzip', 'Content-Length': zipped.length }); res.end(zipped); });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve)); t.after(() => server.close());
-  const response = await requestHtml(`http://127.0.0.1:${server.address().port}/product`);
+  const response = await requestHtml('http://fixture.invalid/product', { proxy: { server: `http://127.0.0.1:${server.address().port}` } });
   assert.equal(response.statusCode, 200); assert.equal(response.html, content);
   assert.equal(response.transfer.bodyBytes, zipped.length); assert.equal(response.transfer.decodedBodyBytes, Buffer.byteLength(content));
   assert.deepEqual(requests, ['/product']); assert.ok(response.transfer.responseHeaderBytes > 0);
 });
 test('실제 브라우저 비교는 기존 네트워크 정책과 파서를 사용해 JS 변경과 부가 요청을 관측한다', async (t) => {
   const requests = [];
-  const server = http.createServer((req, res) => { requests.push(req.url); res.setHeader('Content-Type', req.url === '/extra.js' ? 'text/javascript; charset=utf-8' : 'text/html; charset=utf-8'); res.end(req.url === '/extra.js' ? `document.querySelector('.pdt_name span').textContent='JS 상품';` : html.replace('</body>', '<script src="/extra.js"></script></body>')); });
+  const server = http.createServer((req, res) => { requests.push(new URL(req.url, 'http://fixture.invalid').pathname); res.setHeader('Content-Type', new URL(req.url, 'http://fixture.invalid').pathname === '/extra.js' ? 'text/javascript; charset=utf-8' : 'text/html; charset=utf-8'); res.end(new URL(req.url, 'http://fixture.invalid').pathname === '/extra.js' ? `document.querySelector('.pdt_name span').textContent='JS 상품';` : html.replace('</body>', '<script src="/extra.js"></script></body>')); });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve)); t.after(() => server.close());
-  const result = await browserSample({ id: '93060', url: `http://127.0.0.1:${server.address().port}/product` }, { showBrowser: false });
+  const result = await browserSample({ id: '93060', url: 'http://fixture.invalid/product' }, { proxy: { server: `http://127.0.0.1:${server.address().port}` }, showBrowser: false });
   assert.equal(result.available, true); assert.equal(result.product.nameKo, 'JS 상품'); assert.ok(result.receivedBytes > 0); assert.ok(requests.includes('/extra.js'));
 });
 test('실제 curl 프록시 인증은 표준입력으로 전달하고 CONNECT 502를 목적지 HTTP 응답과 구분한다', async (t) => {

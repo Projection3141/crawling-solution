@@ -2,6 +2,7 @@
 // 목적: 쇼핑몰별 기본값과 입력값을 검증하고 수집·프록시·번역·서버 실행 설정을 구성한다.
 
 const path = require("node:path");
+const { parseNewProductIds } = require("./utils/new-product-selection");
 const {
   hasValue,
   toBoolean,
@@ -37,6 +38,7 @@ const POPULAR_INVENTORY_PAGE_SIZE = 100;
 const DEFAULT_RUN_CONFIG = Object.freeze({
   mall: "cheonyu",
   showBrowser: true,
+  blockImages: true,
   pageStart: 1,
   pageEnd: 0,
   pageOrder: "forward",
@@ -89,6 +91,10 @@ function normalizeProxyServer(value, label = "천유 프록시") {
     throw new Error(
       `${label}는 HTTP 또는 SOCKS5 주소만 지원합니다.`,
     );
+  }
+
+  if (!url.hostname) {
+    throw new Error(`${label} 호스트 또는 IP가 없습니다.`);
   }
 
   if (url.username || url.password) {
@@ -159,10 +165,9 @@ function resolveCheonyuProxy(input, _env, mall) {
   ].some(hasValue);
 
   if (!directProxyRequested) {
-    return {
-      proxySource: "none",
-      proxy: undefined,
-    };
+    throw new Error(input?.cheonyuProxyProfileId
+      ? "선택한 천유 프록시 주소가 없습니다. 프록시 설정을 다시 확인하세요."
+      : "천유 프록시를 선택하세요.");
   }
 
   if (!hasValue(input?.cheonyuProxyServer)) {
@@ -191,19 +196,21 @@ function resolveCheonyuProxyRotation(input, mall) {
   }
 
   return input.cheonyuProxyRotation
-    .filter((item) => item && item.server)
-    .map((item, index) => ({
-      proxyProfileId: String(item.profileId || ""),
-      proxyProfileName: String(item.profileName || `프록시 ${index + 1}`),
-      proxy: normalizeProxyCredentials(
-        {
-          server: item.server,
-          username: item.username,
-          password: item.password,
-        },
-        `천유 순환 프록시 ${index + 1}`,
-      ),
-    }));
+    .map((item, index) => {
+      if (!item || !hasValue(item.server)) throw new Error(`천유 순환 프록시 ${index + 1} 주소가 없습니다.`);
+      return {
+        proxyProfileId: String(item.profileId || ""),
+        proxyProfileName: String(item.profileName || `프록시 ${index + 1}`),
+        proxy: normalizeProxyCredentials(
+          {
+            server: item.server,
+            username: item.username,
+            password: item.password,
+          },
+          `천유 순환 프록시 ${index + 1}`,
+        ),
+      };
+    });
 }
 
 function pickValue(input, inputKey, env, envKey, fallback) {
@@ -331,8 +338,9 @@ function resolveRunConfig(
     mall,
   );
 
-  const accountId = String(pickValue(input, "accountId", env, "ACCOUNT_ID", "")).trim();
-  const accountPw = String(pickValue(input, "accountPw", env, "ACCOUNT_PW", ""));
+  // 계정 선택을 생략하거나 인증정보가 불완전해도 .env 계정으로 대체하지 않는다.
+  const accountId = String(input.accountId || "").trim();
+  const accountPw = String(input.accountPw || "");
   const showBrowser = pickInputBoolean(
     input,
     "showBrowser",
@@ -379,17 +387,31 @@ function resolveRunConfig(
   const saleStatusOnly = changeType === "soldOut";
   const anonymousCollection = ["initial", "longTerm", "newProducts"].includes(collectionKind);
   const newProductOptionAccount = collectionKind === "newProducts" && Boolean(accountId && accountPw);
+  const newProductScope = collectionKind === "newProducts" ? String(input.newProductScope || "recentMonths") : "";
+  if (newProductScope && !["recentMonths", "productIds"].includes(newProductScope)) {
+    throw new Error("새 제품 수집 범위를 선택하세요.");
+  }
+  const newProductIds = newProductScope === "productIds" ? parseNewProductIds(input.newProductIds) : [];
   const keepAccount = !anonymousCollection || newProductOptionAccount;
   const inventoryBest = collectionKind === "inventory" ? String(input.inventoryBest || "attention") : "";
   if (collectionKind === "inventory" && !["attention", "stationery", "snack", "popular"].includes(inventoryBest)) {
     throw new Error("재고 파악 세부항목을 선택하세요: 주목받는 베스트, 문구점 베스트, 과자 베스트, 인기상품");
   }
-  let inventoryProductLimit;
+  const excludePreviousSurplusStock = inventoryBest === "popular" &&
+    pickInputBoolean(input, "excludePreviousSurplusStock", false);
+  let inventoryProductLimit, inventoryProductOffset;
   if (inventoryBest === "popular") {
-    const value = input.inventoryProductLimit;
-    inventoryProductLimit = typeof value === "string" && /^\d+$/.test(value.trim()) ? Number(value) : value;
+    const readRankInteger = value => typeof value === "string" && /^\d+$/.test(value.trim()) ? Number(value) : value;
+    inventoryProductLimit = readRankInteger(input.inventoryProductLimit);
     if (!Number.isSafeInteger(inventoryProductLimit) || inventoryProductLimit < 1) {
-      throw new Error("인기상품 수집 범위에 1 이상의 정수로 상품 수를 입력하세요.");
+      throw new Error("인기상품 수집 범위의 계정당 수집 개수는 1 이상의 정수로 입력하세요.");
+    }
+    if (input.inventoryProductOffset !== undefined) {
+      inventoryProductOffset = readRankInteger(input.inventoryProductOffset);
+      if (!Number.isSafeInteger(inventoryProductOffset) || inventoryProductOffset < 0 ||
+          !Number.isSafeInteger(inventoryProductOffset + inventoryProductLimit)) {
+        throw new Error("인기상품 수집 순위 범위가 올바르지 않습니다.");
+      }
     }
   }
   const collectionMode = String(
@@ -427,8 +449,7 @@ function resolveRunConfig(
 
   if (!anonymousCollection && (!accountId || !accountPw)) {
     throw new Error(
-      "계정 정보가 없습니다. 화면에서 계정을 선택하거나 " +
-      "ACCOUNT_ID / ACCOUNT_PW를 공통 .env에 설정하세요.",
+      "계정 정보가 없습니다. 계정을 한 개 이상 등록한 뒤 등록한 계정을 선택하세요.",
     );
   }
 
@@ -480,20 +501,25 @@ function resolveRunConfig(
     accountId: keepAccount ? accountId : "",
     accountPw: keepAccount ? accountPw : "",
     accountName: keepAccount ? String(input.accountName || "") : "비로그인",
+    localCredentialId: String(input.localCredentialId || "").trim(),
     collectionKind,
     anonymousCollection,
     newProductOptionAccount,
+    newProductScope,
+    newProductIds,
     inventoryOnly,
     saleStatusOnly,
     changeType,
     inventoryBest,
     inventoryProductLimit,
+    inventoryProductOffset,
+    excludePreviousSurplusStock,
     consumerPriceOnly: Boolean(collectionKind) && !inventoryOnly,
     longTermDays: pickInputInteger(input, "longTermDays", 90, 1),
     collectionMode,
     detailTargetMode,
     showBrowser,
-    blockImages: !showBrowser || pickInputBoolean(input, "blockImages", false),
+    blockImages: !showBrowser || pickInputBoolean(input, "blockImages", DEFAULT_RUN_CONFIG.blockImages),
     headless: !showBrowser,
     pageStart: inventoryOnly || collectionKind === "newProducts" ? 1 : pageStart,
     pageEnd: inventoryOnly || collectionKind === "newProducts" ? 0 : pageEnd,
@@ -593,12 +619,16 @@ function toSafeConfig(config) {
     collectionKind: config.collectionKind,
     anonymousCollection: config.anonymousCollection,
     newProductOptionAccount: config.newProductOptionAccount,
+    newProductScope: config.newProductScope,
+    newProductIds: config.newProductIds,
     consumerPriceOnly: config.consumerPriceOnly,
     inventoryOnly: config.inventoryOnly,
     saleStatusOnly: config.saleStatusOnly,
     changeType: config.changeType,
     inventoryBest: config.inventoryBest,
     inventoryProductLimit: config.inventoryProductLimit,
+    inventoryProductOffset: config.inventoryProductOffset,
+    excludePreviousSurplusStock: config.excludePreviousSurplusStock,
     longTermDays: config.longTermDays,
     mall: config.mall,
     mallLabel: config.mallLabel,
@@ -659,12 +689,11 @@ function getPublicDefaults(env = process.env, outputDirectory = "") {
         ? requestedDetailTargetMode
         : "all",
       showBrowser: DEFAULT_RUN_CONFIG.showBrowser,
+      blockImages: DEFAULT_RUN_CONFIG.blockImages,
       pageStart: DEFAULT_RUN_CONFIG.pageStart,
       pageEnd: DEFAULT_RUN_CONFIG.pageEnd,
       proxyRotationPages: DEFAULT_RUN_CONFIG.proxyRotationPages,
       pageSize: MALLS[mall].defaultPageSize,
-      hasAccountId: hasValue(env.ACCOUNT_ID),
-      hasAccountPw: hasValue(env.ACCOUNT_PW),
     },
 
     outputDirectory,

@@ -2,6 +2,8 @@ const fs = require('node:fs/promises');
 const path = require('node:path');
 const { randomUUID } = require('node:crypto');
 const { chromium } = require('playwright');
+const { normalizeProxyCredentials } = require('../src/config');
+const { createCollectionProxy, inferProxyProvider } = require('../src/utils/collection-proxy');
 
 const ORIGIN = 'https://www.cheonyu.com';
 const PRODUCT_PATH = '/commersAPI/cyproduct.html';
@@ -111,15 +113,23 @@ async function readPage(page, number) {
   return result;
 }
 
-function createCommerceCollector({ directory, browserType = chromium, onProgress = () => {} }) {
+function createCommerceCollector({ directory, getProxy, browserType = chromium, onProgress = () => {} }) {
   let running = false;
   let browser;
-  async function run({ accountId, password, count } = {}) {
+  async function run({ accountId, password, count, proxyProfileId } = {}) {
     if (running) throw new Error('커머스 상품 수집이 진행 중입니다.');
     if (typeof accountId !== 'string' || !accountId.trim() || typeof password !== 'string' || !password) {
       throw new Error('천유 커머스 ID와 비밀번호를 입력하세요.');
     }
     if (!Number.isSafeInteger(count) || count < 1) throw new Error('수집 개수는 1 이상의 정수로 입력하세요.');
+    const profileId = String(proxyProfileId || '').trim();
+    if (!profileId) throw new Error('천유 커머스 수집에 사용할 프록시를 선택하세요.');
+    if (typeof getProxy !== 'function') throw new Error('천유 커머스 프록시 저장소를 사용할 수 없습니다.');
+    const profile = getProxy(profileId);
+    if (!profile) throw new Error('선택한 프록시를 찾을 수 없습니다.');
+    let proxy = normalizeProxyCredentials(profile, '천유 커머스 프록시');
+    const provider = profile.provider || inferProxyProvider(proxy.server);
+    if (['dataimpulse', 'decodo'].includes(provider)) proxy = createCollectionProxy(proxy, true, provider);
 
     running = true;
     const products = new Map();
@@ -127,8 +137,8 @@ function createCommerceCollector({ directory, browserType = chromium, onProgress
     let stopReason = 'endOfList';
     let detail = '';
     try {
-      browser = await browserType.launch({ headless: true });
-      const context = await browser.newContext({ serviceWorkers: 'block' });
+      browser = await browserType.launch({ headless: false });
+      const context = await browser.newContext({ serviceWorkers: 'block', proxy });
       await context.route('**/*', route => route.request().resourceType() === 'image' ? route.abort() : route.fallback());
       const page = await context.newPage();
       page.setDefaultTimeout(30000);

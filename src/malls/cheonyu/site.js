@@ -6,6 +6,15 @@ const { extractPageNumber } = require("../shared/parsing");
 const { performance } = require("node:perf_hooks");
 const { fillFirstAvailable } = require("../../utils/browser");
 const { recordDiagnostic, describeDiagnosticPage } = require("../../utils/collection-diagnostics");
+const { beginLoginDiagnostics, watchLoginRejection } = require("./login-diagnostics");
+const { withLoginDeadline } = require("./login-deadline");
+const {
+  classifyCheonyuOptionRows,
+  EXPLICIT_NO_OPTION_LABELS,
+  MATCHED_DEFAULT_OPTION_STOCK,
+  isDefaultOptionCandidate,
+  parseObservedCheonyuStock,
+} = require("./option-classification");
 const { isRecoverableStickySessionError, isTerminalStickyConnectionError } = require("../../utils/collection-failure");
 const {
   formatMs,
@@ -37,7 +46,9 @@ const {
 } = require("./logger");
 
 const CHEONYU_PAGE_PACING_BUDGET_MS = 2 * 60 * 1000;
-const isAuthenticatedNewOptionProbe = config => config.newProductOptionAccount === true && config.anonymousCollection === false;
+const isAuthenticatedNewOptionProbe = config =>
+  (config.newProductOptionAccount === true || config.optionBarcodeOnly === true) && config.anonymousCollection === false;
+const isProductIdOptionProbe = config => config.collectionKind === "newProducts" && config.newProductScope === "productIds";
 const CHEONYU_PAGE_HARD_COOLDOWN_MS = 30 * 1000;
 const CHEONYU_POPUP_PROGRESS_POLL_MS = 2000;
 const CHEONYU_POPUP_MAX_ADAPTIVE_WAIT_MS = 20 * 1000;
@@ -46,6 +57,7 @@ const CHEONYU_PAGE_POPUP_ADAPTIVE_BUDGET_MS =
 const CHEONYU_POPUP_NO_PROGRESS_POLL_LIMIT = 3;
 const CHEONYU_HIGH_POPUP_MISSING_RATIO = 0.1;
 const CHEONYU_DEFERRED_RETRY_BATCH_SIZE = 20;
+const CHEONYU_POPULAR_RETRY_BATCH_SIZES = [CHEONYU_DEFERRED_RETRY_BATCH_SIZE, 5, 1];
 
 // 천유닷컴 페이지에서 성능·DOM 상태를 읽는다.
 async function readCheonyuPageRuntimeSnapshot(page) {
@@ -222,6 +234,7 @@ async function loginCheonyuSteps(
   {
     verificationTarget = "list",
   } = {},
+  diagnostics,
 ) {
   const selectors = CHEONYU_SITE.selectors.login;
   const loginRequestTimeoutMs = Math.max(
@@ -251,8 +264,11 @@ async function loginCheonyuSteps(
     },
   );
 
+  throwIfAborted(signal);
   await fillFirstAvailable(page, selectors.idInputs, config.accountId, "ID");
+  throwIfAborted(signal);
   await fillFirstAvailable(page, selectors.passwordInputs, config.accountPw, "PW");
+  throwIfAborted(signal);
 
   let submitted = false;
 
@@ -260,6 +276,8 @@ async function loginCheonyuSteps(
     const locator = page.locator(selector).first();
 
     if ((await locator.count()) < 1) continue;
+    await diagnostics?.beforeSubmit();
+    throwIfAborted(signal);
 
     const [loginResponse] = await Promise.all([
       page.waitForResponse(
@@ -284,7 +302,9 @@ async function loginCheonyuSteps(
       locator.click({ noWaitAfter: true }),
     ]);
 
+    throwIfAborted(signal);
     if (loginResponse.status() >= 400) {
+      diagnostics?.afterResponse(loginResponse);
       throw new Error(
         `천유닷컴 로그인 요청 실패: HTTP ${loginResponse.status()}`,
       );
@@ -305,9 +325,11 @@ async function loginCheonyuSteps(
       ]);
     } finally {
       if (loginResponseTimer) clearTimeout(loginResponseTimer);
+      diagnostics?.afterResponse(loginResponse, !loginResponseError);
     }
 
     if (loginResponseError) throw loginResponseError;
+    throwIfAborted(signal);
 
     submitted = true;
     break;
@@ -348,15 +370,14 @@ async function loginCheonyuSteps(
       : verifyOnHome ? "[LOGIN] 메인 페이지에서 로그인 확인" : verifyOnBrands ? "[LOGIN] 브랜드 목록에서 로그인 확인" : "[LOGIN] 메인 페이지를 건너뛰고 전체 상품 목록으로 이동",
   );
 
+  diagnostics?.markVerification(verificationTarget);
   await gotoCheonyuSafely(
     page,
     verificationUrl,
     config,
     verifyOnCart ? "로그인 확인 및 장바구니" : verifyOnBrands ? "로그인 확인 및 브랜드 목록" : "로그인 확인 및 상품 목록",
     signal,
-    {
-      readySelector: verificationReadySelector,
-    },
+    { readySelector: verificationReadySelector },
   );
 
   let verificationHtml;
@@ -385,6 +406,7 @@ async function loginCheonyuSteps(
     }
   }
 
+  throwIfAborted(signal);
   logCheonyuSuccess("[LOGIN] 천유닷컴 로그인 성공");
 
   return {
@@ -397,13 +419,32 @@ async function loginCheonyuSteps(
 /** 로그인 시도와 결과를 실제 페이지의 프록시·세션에 연결해 남긴다. */
 async function loginCheonyu(page, config, signal, options) {
   recordDiagnostic("login-start", describeDiagnosticPage(page));
+  const diagnostics = beginLoginDiagnostics(page, config, CHEONYU_SITE.selectors.login);
+  const rejection = watchLoginRejection(page);
+  const rejected = new AbortController();
+  const denied = rejection.rejected.catch(error => {
+    rejected.abort(error);
+    // Interrupt the pending verification/action so it cannot navigate after the handoff.
+    void Promise.resolve().then(() => page.close({ runBeforeUnload: false })).catch(() => {});
+    throw error;
+  });
   try {
-    const result = await loginCheonyuSteps(page, config, signal, options);
+    let result;
+    try {
+      result = await withLoginDeadline(page, signal, loginSignal => Promise.race([
+        loginCheonyuSteps(page, config, AbortSignal.any([loginSignal, rejected.signal]), options, diagnostics), denied,
+      ]));
+    } finally {
+      await diagnostics?.finish();
+    }
     recordDiagnostic("login-succeeded", describeDiagnosticPage(page));
     return result;
   } catch (error) {
-    recordDiagnostic("login-failed", { ...describeDiagnosticPage(page), error });
-    throw error;
+    const failure = signal?.aborted ? error : rejection.getError() || error;
+    recordDiagnostic("login-failed", { ...describeDiagnosticPage(page), error: failure });
+    throw failure;
+  } finally {
+    rejection.dispose();
   }
 }
 
@@ -500,6 +541,23 @@ async function addProductsFromListPagesToCart(
 ) {
   throwIfAborted(signal);
 
+  if (isProductIdOptionProbe(config)) {
+    const allTargets = [];
+    const pageResults = [];
+    for (const product of products) {
+      throwIfAborted(signal);
+      const pageNo = Number(product.page) || 1;
+      onProgress({ stage: "cart", currentPage: pageNo,
+        message: `천유 상품 ${product.productId}의 옵션을 장바구니에서 확인합니다.` });
+      const bulkResult = await addCheonyuProductBatchesToCart(
+        page, pageNo, config, [product], signal,
+      );
+      allTargets.push(product);
+      pageResults.push({ page: pageNo, targetCount: 1, bulkResult });
+    }
+    return { allTargets, pageResults };
+  }
+
   const groups = groupProductsByPage(products);
   const pageResults = [];
   const allTargets = [];
@@ -521,7 +579,7 @@ async function addProductsFromListPagesToCart(
       signal,
     );
     if (isAuthenticatedNewOptionProbe(config) && !parseLoginState(html).loggedIn) {
-      throw Object.assign(new Error("새 상품 목록에서 천유 로그인 상태를 확인하지 못했습니다."),
+      throw Object.assign(new Error("상품 목록에서 천유 로그인 상태를 확인하지 못했습니다."),
         { code: "CHEONYU_LOGIN_REQUIRED" });
     }
     const requestMap = new Map(
@@ -802,6 +860,7 @@ function parseListHtml(html, pageNo, config) {
       consumerPrice: Number.isFinite(consumerPrice) && consumerPrice > 0 ? consumerPrice : null,
       imageUrl: "",
       isSoldOut,
+      ...(collectDetailFields || config.optionBarcodeOnly ? { hasOptionHint } : {}),
       // Anonymous pages hide purchase controls; absence is not evidence of sold-out stock.
       ...(!config.anonymousCollection ? {
         unavailableInCart: false,
@@ -818,7 +877,6 @@ function parseListHtml(html, pageNo, config) {
             packageQty: packageInfo.packageQty,
             packageUnit: packageInfo.packageUnit,
             packageText: packageInfo.packageText,
-            hasOptionHint,
           }
         : {}),
       saleStatus: config.anonymousCollection ? (isSoldOut ? "SOLD_OUT" : null) : cartAddable ? "ON_SALE" : "SOLD_OUT",
@@ -1388,16 +1446,8 @@ async function waitForStableCheonyuBulkSelection(
     ...(lastState?.uncheckedProductIds || []),
     ...(lastState?.quantityMismatchIds || []),
   ].every((productId) => disabledProductIdSet.has(String(productId)));
-  const maxExcludedProductCount = getSafetyNumber(
-    config,
-    "bulkSelectionMaxExcludedCount",
-    5,
-    1,
-    10,
-  );
   const canExcludeDisabledProducts =
     disabledProductIds.length > 0 &&
-    disabledProductIds.length <= maxExcludedProductCount &&
     disabledSignature === disabledProductIds.slice().sort().join("|") &&
     disabledSince > 0 &&
     Date.now() - disabledSince >= stableMs &&
@@ -1413,8 +1463,8 @@ async function waitForStableCheonyuBulkSelection(
 
   /**
    * 목록 자체에서 체크박스나 수량 입력이 계속 disabled인 상품은
-   * 재시도해도 선택할 수 없다. 이 경우에만 상위 batch가 해당 상품을
-   * 장바구니 재고 대상에서 제외하고 나머지 상품을 계속 처리한다.
+   * 재시도해도 선택할 수 없다. 개수에 관계없이 식별된 상품만 제외하고,
+   * 상위 batch가 나머지 상품의 선택 상태를 다시 확인하게 한다.
    */
   if (canExcludeDisabledProducts) {
     throw markSiteError(
@@ -1459,7 +1509,7 @@ function splitCheonyuProductBatches(products, batchSize) {
   return batches;
 }
 
-function mergeCheonyuBulkBatchResults(pageNo, batchResults) {
+function mergeCheonyuBulkBatchResults(pageNo, batchResults, confirmedPopupOnly) {
   const popupOptionRows = [];
   const unavailableProductIds = new Set();
   const popupDirectProductIds = new Set();
@@ -1472,7 +1522,11 @@ function mergeCheonyuBulkBatchResults(pageNo, batchResults) {
     const result = batch.result || {};
     const unavailable = result.unavailablePopupResult || {};
 
-    popupOptionRows.push(...(result.popupOptionRows || []));
+    const directIds = new Set((result.popupDirectProductIds || []).map(String));
+    // 재시도로 완성된 상품에 이전 팝업의 불완전한 옵션 행을 합치지 않는다.
+    for (const row of result.popupOptionRows || []) {
+      if (!confirmedPopupOnly || directIds.has(String(row.productId))) popupOptionRows.push(row);
+    }
     selectedCount += Number(result.selectedCount) || 0;
     confirmedCount += Number(unavailable.confirmedCount) || 0;
 
@@ -1480,8 +1534,8 @@ function mergeCheonyuBulkBatchResults(pageNo, batchResults) {
       unavailableProductIds.add(String(productId));
     }
 
-    for (const productId of result.popupDirectProductIds || []) {
-      popupDirectProductIds.add(String(productId));
+    for (const productId of directIds) {
+      popupDirectProductIds.add(productId);
     }
 
     for (const productId of result.cartSubmittedProductIds || []) {
@@ -1532,6 +1586,7 @@ async function addCheonyuProductBatchesToCart(
     recoverDeferredPage = null,
   } = {},
 ) {
+  const rankedStock = popupOnly && config.inventoryBest === "popular";
   const batchSize = getSafetyNumber(
     config,
     "bulkCartBatchSize",
@@ -1551,7 +1606,7 @@ async function addCheonyuProductBatchesToCart(
   const maxDeferredAttempts = getSafetyNumber(
     config,
     "bulkPartialPopupRetryCount",
-    2,
+    rankedStock ? CHEONYU_POPULAR_RETRY_BATCH_SIZES.length : 2,
     1,
     5,
   );
@@ -1599,6 +1654,8 @@ async function addCheonyuProductBatchesToCart(
         return "요청한 옵션을 찾지 못함";
       case "OPTION_SELECTION_FAILED":
         return "옵션 선택 실패";
+      case "OPTION_CLASSIFICATION_AMBIGUOUS":
+        return "옵션 구성을 확정하지 못함";
       case "NO_SELECTABLE_OPTIONS":
         return "상품의 선택 가능한 옵션 없음";
       case "OPTION_NOT_PURCHASABLE":
@@ -1653,12 +1710,15 @@ async function addCheonyuProductBatchesToCart(
       const missingRatio = targets.length > 0
         ? retryProducts.length / targets.length
         : 0;
+      const retryBatchSize = rankedStock
+        ? CHEONYU_POPULAR_RETRY_BATCH_SIZES[deferredRound - 1] ?? 1
+        : CHEONYU_DEFERRED_RETRY_BATCH_SIZE;
       const retryQueueEntries =
-        missingRatio > CHEONYU_HIGH_POPUP_MISSING_RATIO
+        rankedStock || missingRatio > CHEONYU_HIGH_POPUP_MISSING_RATIO
           ? retryEntries.flatMap((entry) =>
               splitCheonyuProductBatches(
                 entry.products,
-                Math.min(batchSize, CHEONYU_DEFERRED_RETRY_BATCH_SIZE),
+                Math.min(batchSize, retryBatchSize),
               ).map((products, index) => ({
                 ...entry,
                 products,
@@ -1693,7 +1753,7 @@ async function addCheonyuProductBatchesToCart(
               ? `로그인·스티키 세션을 유지한 새 탭에서 `
               : `다음 프록시의 새 컨텍스트에서 `) +
             `${retryProducts.length}개를 ` +
-            `${CHEONYU_DEFERRED_RETRY_BATCH_SIZE}개씩 재시도합니다.`,
+            `최대 ${retryBatchSize}개씩 재시도합니다.`,
         );
         await closeCheonyuOptionPopup(page).catch(() => null);
         await page
@@ -1755,7 +1815,7 @@ async function addCheonyuProductBatchesToCart(
         config,
         batch,
         signal,
-        { submitToCart },
+        { submitToCart, openByProductId: isProductIdOptionProbe(config) },
       );
     } catch (error) {
       rememberUnavailableProducts(batch);
@@ -1823,6 +1883,7 @@ async function addCheonyuProductBatchesToCart(
           "UNRESOLVED_UNAVAILABLE_PRODUCTS",
           "REQUESTED_OPTION_NOT_FOUND",
           "OPTION_SELECTION_FAILED",
+          "OPTION_CLASSIFICATION_AMBIGUOUS",
           "NO_SELECTABLE_OPTIONS",
           "OPTION_NOT_PURCHASABLE",
           "QUANTITY_EXCEEDS_STOCK",
@@ -1857,7 +1918,17 @@ async function addCheonyuProductBatchesToCart(
           recoveryIdSet.size < 1 &&
           recoveryCode === "CHEONYU_BULK_SELECTION_NOT_STABLE"
         ) {
-          for (const productId of toIdSet(recoveryDetails.missingProductIds)) {
+          // 선택에 성공한 상품까지 배치 전체 보류로 번지지 않도록,
+          // 마지막 확인에서 문제가 식별된 상품만 분리한다.
+          for (const productId of toIdSet([
+            ...(recoveryDetails.missingProductIds || []),
+            ...(recoveryDetails.duplicateProductIds || []),
+            ...(recoveryDetails.disabledProductIds || []),
+            ...(recoveryDetails.missingCountInputIds || []),
+            ...(recoveryDetails.disabledCountInputIds || []),
+            ...(recoveryDetails.uncheckedProductIds || []),
+            ...(recoveryDetails.quantityMismatchIds || []),
+          ])) {
             recoveryIdSet.add(productId);
           }
         }
@@ -1915,6 +1986,18 @@ async function addCheonyuProductBatchesToCart(
 
           if (skippedIds.size > 0) {
             await closeCheonyuOptionPopup(page).catch(() => null);
+            if (
+              recoveryCode === "CHEONYU_BULK_SELECTION_NOT_STABLE" &&
+              remainingProducts.length > 0
+            ) {
+              await resetCheonyuBulkListPage(
+                page,
+                pageNo,
+                config,
+                remainingProducts,
+                signal,
+              );
+            }
             logCheonyuWarn(
               `[BULK ${pageNo}] ${recoveryCode}로 ${skippedIds.size}개 ` +
               `상품의 장바구니 재고 수집을 제외하고 ` +
@@ -2028,9 +2111,11 @@ async function addCheonyuProductBatchesToCart(
       continue;
     }
 
-    const missingPopupProductIds = Array.from(
-      new Set((result?.missingPopupProductIds || []).map((value) => String(value))),
-    );
+    const observedIds = toIdSet(result.popupDirectProductIds);
+    const unavailableIds = toIdSet(result.unavailableProductIds);
+    const missingPopupProductIds = rankedStock
+      ? batch.map(product => String(product.productId)).filter(id => !observedIds.has(id) && !unavailableIds.has(id))
+      : [...toIdSet(result.missingPopupProductIds)];
     const missingPopupProductIdSet = new Set(missingPopupProductIds);
     const missingPopupProducts = batch.filter((product) =>
       missingPopupProductIdSet.has(String(product.productId)),
@@ -2068,7 +2153,7 @@ async function addCheonyuProductBatchesToCart(
           missingPopupProducts,
           batchPath,
           "CHEONYU_POPUP_PARTIAL_DEFERRED_FAILED",
-          `페이지 완료 후 누락 상품만 ${maxDeferredAttempts}회 재시도했지만 팝업에 생성되지 않았습니다.`,
+          `페이지 완료 후 누락 상품만 ${maxDeferredAttempts}회 재시도했지만 팝업 재고를 확인하지 못했습니다.`,
         );
         logCheonyuWarn(
           `[BULK ${pageNo}] 팝업 누락 ${missingPopupProducts.length}개 재시도 한도 초과 · 제외 후 계속 진행: ${missingPopupProductIds.join(", ")}`,
@@ -2122,7 +2207,7 @@ async function addCheonyuProductBatchesToCart(
     }
   }
 
-  const mergedResult = mergeCheonyuBulkBatchResults(pageNo, batchResults);
+  const mergedResult = mergeCheonyuBulkBatchResults(pageNo, batchResults, rankedStock);
   const unavailableProductIds = Array.from(
     new Set([
       ...mergedResult.unavailableProductIds.map(String),
@@ -2187,6 +2272,7 @@ async function parseAndPreparePopupOptions(
   submitToCart = true,
   excludedProductIds = [],
 ) {
+  const compareDefaultStock = config.collectionKind === "newProducts" && isAuthenticatedNewOptionProbe(config);
   const requests = requestedProducts.map((item) => ({
     productId: String(item.productId || ""),
     productName: String(item.productName || "").replace(/\s+/g, " ").trim(),
@@ -2200,9 +2286,18 @@ async function parseAndPreparePopupOptions(
       }))
       : [],
   }));
+  const defaultStockByProduct = new Map();
+  if (compareDefaultStock) {
+    for (const product of requestedProducts) {
+      if (product.hasNamedDetailOptions || product.cartRequests?.length) continue;
+      const stock = parseObservedCheonyuStock(product.listMaxStock) ??
+        parseObservedCheonyuStock(product.representativeStockQuantity);
+      if (stock !== null) defaultStockByProduct.set(String(product.productId), stock);
+    }
+  }
 
-  return page.evaluate(
-    ({ pageNo, requests, defaultOptionQty, lowStockThreshold, submitToCart, excludedProductIds }) => {
+  const rows = await page.evaluate(
+    ({ pageNo, requests, defaultOptionQty, lowStockThreshold, submitToCart, excludedProductIds, explicitNoOptionLabels, compareDefaultStock }) => {
       const excluded = new Set(excludedProductIds);
       const normalize = (value) =>
         String(value || "").replace(/\s+/g, " ").trim();
@@ -2210,6 +2305,7 @@ async function parseAndPreparePopupOptions(
         normalize(value).replace(/^\[[^\]]+\]\s*/, "");
       const toNumber = (value) =>
         Number(String(value || "").replace(/[^\d-]/g, "")) || 0;
+      const isExplicitNoOptionName = value => explicitNoOptionLabels.includes(String(value ?? "").replace(/\s+/g, ""));
       const isVisible = (element) => {
         if (!element) return false;
         const style = window.getComputedStyle(element);
@@ -2336,14 +2432,18 @@ async function parseAndPreparePopupOptions(
           const rawOptionId = normalize(
             checkbox?.value || tr.querySelector("input[name='optionCHKPOP']")?.value || "",
           );
-          const rawOptionText = normalize(
-            tr.querySelector("td.option_txt")?.innerText ||
-            tr.querySelector("td#tdOption")?.innerText ||
-            "",
-          );
-          const hasOption = rawOptionId !== "";
-          const optionId = hasOption ? rawOptionId : "0";
-          const optionText = hasOption ? rawOptionText : "";
+          const primaryLabel = tr.querySelector("td.option_txt, td#tdOption");
+          const primaryText = normalize(primaryLabel?.textContent);
+          const defaultLabel = Array.from(tr.querySelectorAll("td, label, span")).find(element =>
+            (!primaryLabel || element === primaryLabel || !primaryLabel.contains(element)) &&
+            isExplicitNoOptionName(normalize(element.textContent)));
+          const rawOptionText = primaryText || normalize(defaultLabel?.textContent);
+          const rawOptionNameConflict = Boolean(primaryText && !isExplicitNoOptionName(primaryText) && defaultLabel);
+          const optionKind = isExplicitNoOptionName(rawOptionText) ? "single" :
+            /^[0-9]+$/.test(rawOptionId) && /[1-9]/.test(rawOptionId) && rawOptionText ? "option" : "unknown";
+          const hasOption = optionKind === "unknown" ? null : optionKind === "option";
+          const optionId = optionKind === "single" ? "0" : rawOptionId;
+          const optionText = optionKind === "single" ? "" : rawOptionText;
           const submitOptionId = String(tr.querySelector("input#inOPidx")?.value || "");
           const maxStockInput = tr.querySelector("input#inOPMaxStock");
           const maxStock = toNumber(maxStockInput?.value);
@@ -2353,7 +2453,7 @@ async function parseAndPreparePopupOptions(
             Boolean(countInput) &&
             Boolean(maxStockInput) &&
             String(maxStockInput.value ?? "").trim() !== "";
-          const selectable = complete && !disabled && maxStock > 0;
+          const selectable = complete && !disabled && maxStock > 0 && optionKind !== "unknown";
           const matchedRequest = requestProduct?.cartRequests.find((request) => {
             const requestedOptionId = String(request.optionId ?? "0");
             return requestedOptionId === optionId;
@@ -2407,9 +2507,14 @@ async function parseAndPreparePopupOptions(
             brandText,
             optionText,
             optionId,
+            rawOptionId,
+            rawOptionText,
+            rawOptionNameConflict,
+            optionKind,
             submitOptionId,
             hasOption,
             maxStock,
+            ...(compareDefaultStock ? { rawMaxStock: maxStockInput?.value } : {}),
             disabled,
             complete,
             selectable,
@@ -2447,8 +2552,70 @@ async function parseAndPreparePopupOptions(
       lowStockThreshold: config.lowStockThreshold,
       submitToCart,
       excludedProductIds,
+      explicitNoOptionLabels: EXPLICIT_NO_OPTION_LABELS,
+      compareDefaultStock,
     },
   );
+  const blocks = new Map();
+  for (const row of rows) {
+    if (!blocks.has(row.productIndex)) blocks.set(row.productIndex, []);
+    blocks.get(row.productIndex).push(row);
+  }
+  const blockCountsByProduct = new Map();
+  for (const [firstRow] of blocks.values()) {
+    const id = firstRow.productId;
+    blockCountsByProduct.set(id, (blockCountsByProduct.get(id) || 0) + 1);
+  }
+  const unselectedBlocks = [];
+  for (const [productIndex, blockRows] of blocks) {
+    const productId = blockRows[0].productId;
+    const representativeStock = defaultStockByProduct.get(productId);
+    const stockMatched = representativeStock !== undefined && blockCountsByProduct.get(productId) === 1 && blockRows.every(row =>
+      row.complete && !row.rawOptionNameConflict && isDefaultOptionCandidate(row.rawOptionText) &&
+      parseObservedCheonyuStock(row.rawMaxStock) === representativeStock);
+    let classification = { kind: "single", reason: MATCHED_DEFAULT_OPTION_STOCK };
+    if (!stockMatched) {
+      classification = classifyCheonyuOptionRows(blockRows.flatMap(row => [
+        { optionId: row.rawOptionId, optionName: row.rawOptionText },
+        ...(row.rawOptionNameConflict ? [{ optionId: "0", optionName: EXPLICIT_NO_OPTION_LABELS[0] }] : []),
+      ]), { hasOptionControls: true });
+      if (representativeStock !== undefined && classification.reason === "EXPLICIT_NO_OPTION") {
+        classification = { kind: "unknown", reason: "DEFAULT_OPTION_STOCK_UNCONFIRMED" };
+      }
+    }
+    if (stockMatched || classification.kind === "unknown") unselectedBlocks.push(productIndex);
+    for (const row of blockRows) {
+      row.optionKind = classification.kind;
+      row.optionClassificationReason = classification.reason;
+      row.hasOption = classification.kind === "unknown" ? null : classification.kind === "option";
+      if (classification.kind === "single") {
+        row.optionId = "0";
+        row.optionText = "";
+      }
+      if (stockMatched || classification.kind === "unknown") {
+        row.selectable = false;
+        row.selectedForCart = false;
+        row.requestedQty = 0;
+      }
+    }
+  }
+  if (submitToCart && unselectedBlocks.length) {
+    await page.evaluate(productIndexes => {
+      const blocks = Array.from(document.querySelectorAll(".many_add")).filter(element => {
+        const style = window.getComputedStyle(element), rect = element.getBoundingClientRect();
+        return style.display !== "none" && style.visibility !== "hidden" && Number(style.opacity || "1") > 0 && rect.width > 0 && rect.height > 0;
+      });
+      for (const index of productIndexes) {
+        for (const checkbox of blocks[index]?.querySelectorAll("input#optionCHKPOP, input[name='optionCHKPOP']") || []) {
+          checkbox.checked = false;
+          checkbox.dispatchEvent(new Event("input", { bubbles: true }));
+          checkbox.dispatchEvent(new Event("change", { bubbles: true }));
+        }
+      }
+      if (typeof window.fnSumTotalPrice === "function") window.fnSumTotalPrice();
+    }, unselectedBlocks);
+  }
+  return rows;
 }
 
 /** 현재 화면에 표시된 천유 옵션 팝업 상태를 수집한다. */
@@ -2920,7 +3087,9 @@ async function waitForReadyCheonyuOptionPopup(
 
     const hasUsablePartialPopup =
       partialState.visibleWrapperCount > 0 &&
-      partialState.optionTableCount === partialState.visibleWrapperCount &&
+      (config.inventoryBest === "popular" && config.popupInventoryOnly
+        ? partialState.optionTableCount > 0
+        : partialState.optionTableCount === partialState.visibleWrapperCount) &&
       partialState.optionRowCount > 0 &&
       (config.popupInventoryOnly || partialState.completeRowCount === partialState.optionRowCount);
 
@@ -2960,11 +3129,15 @@ async function resetCheonyuBulkListPage(
   requestedProducts,
   signal,
 ) {
+  if (isProductIdOptionProbe(config)) {
+    await prepareCheonyuProductIdCartPage(page, config, signal);
+    return;
+  }
   logCheonyuWarn(
     `[BULK ${pageNo}] 옵션 요청 상태 초기화를 위해 목록 페이지를 새로 불러옵니다.`,
   );
 
-  await closeCheonyuOptionPopup(page);
+  await closeCheonyuOptionPopup(page, { discardSelection: config.inventoryBest === "popular" });
 
   const listUrl = buildListUrl(pageNo, config);
   await gotoCheonyuSafely(
@@ -2988,6 +3161,35 @@ async function resetCheonyuBulkListPage(
       throw new Error("요청한 천유 인기상품 목록 대신 다른 페이지로 이동했습니다.");
     }
   }
+}
+
+/** 상세의 옵션 표와 팝업 표가 섞이지 않도록 로그인한 홈에서 시작한다. */
+async function prepareCheonyuProductIdCartPage(page, config, signal) {
+  const homeUrl = new URL("/", config.baseUrl).toString();
+  await gotoCheonyuSafely(page, homeUrl, config, "상품번호 옵션 확인 준비", signal, {
+    readySelector: `#s1, ${CHEONYU_SITE.selectors.login.logoutLink}`,
+  });
+  if (!parseLoginState(await page.content()).loggedIn) {
+    throw Object.assign(new Error("상품번호 옵션 확인 전에 천유 로그인 상태가 해제되었습니다."),
+      { code: "CHEONYU_LOGIN_REQUIRED" });
+  }
+  const currentUrl = new URL(page.url());
+  if (currentUrl.pathname !== "/" ||
+      currentUrl.hostname.replace(/^www\./i, "") !== new URL(homeUrl).hostname.replace(/^www\./i, "")) {
+    throw markSiteError(new Error("상품번호 옵션 확인을 위한 천유 메인 페이지로 이동하지 못했습니다."), {
+      retryable: false, code: "CHEONYU_CART_HOME_MISMATCH", stage: "cheonyu-popup",
+    });
+  }
+  try {
+    await page.waitForFunction(() => typeof window.fnCheckCartIn === "function", null, {
+      timeout: config.navigationTimeoutMs,
+    });
+  } catch (cause) {
+    throw markSiteError(new Error("천유 메인 페이지에서 장바구니 옵션 확인 함수 fnCheckCartIn을 찾지 못했습니다.", { cause }), {
+      retryable: false, code: "CHEONYU_CART_RUNTIME_UNAVAILABLE", stage: "cheonyu-popup",
+    });
+  }
+  throwIfAborted(signal);
 }
 
 const cheonyuPopupWorkloadTrackers = new WeakMap();
@@ -3044,10 +3246,19 @@ async function clickBulkCartAndConfirm(
   config,
   requestedProducts = [],
   signal,
-  { submitToCart = true } = {},
+  { submitToCart = true, openByProductId = false } = {},
 ) {
+  if (openByProductId) {
+    const requests = createCheonyuBulkRequests(requestedProducts, config);
+    if (requests.length !== 1 || !/^\d+$/.test(requests[0].productId) || requests[0].quantity !== 1) {
+      throw markSiteError(new Error("상품번호 옵션 확인은 한 상품을 수량 1로 요청해야 합니다."), {
+        retryable: false, code: "CHEONYU_PRODUCT_ID_CART_REQUEST_INVALID", stage: "cheonyu-popup",
+      });
+    }
+  }
   const popupWorkloadTracker = getCheonyuPopupWorkloadTracker(signal, page);
   const selectors = CHEONYU_SITE.selectors.list;
+  const rankedStock = config.inventoryBest === "popular" && config.popupInventoryOnly && !submitToCart;
   const maxAttempts = getSafetyNumber(
     config,
     "optionPopupMaxAttempts",
@@ -3095,10 +3306,29 @@ async function clickBulkCartAndConfirm(
           };
         }
 
-        if (attempt > 1) {
-          const shouldHardReset =
-            attemptRequestedProducts.length > 0 &&
-            (attempt - 1) % hardResetEvery === 0;
+        let selectionStableAt;
+        let clickStartedAt;
+        let clickCompletedAt;
+        const popupWaitTimeoutMs =
+          attempt <= 5 ? 30000 : attempt <= 10 ? 45000 : 60000;
+
+        if (openByProductId) {
+          await prepareCheonyuProductIdCartPage(page, config, signal);
+          const productId = String(attemptRequestedProducts[0].productId);
+          lastSelectionState = { mode: "product-id", requestedProductIds: [productId] };
+          selectionStableAt = performance.now();
+          logCheonyuInfo(`[BULK ${pageNo}] 상품번호 ${productId} 옵션 확인` +
+            (attempt > 1 ? ` (${attempt}차 시도)` : ""));
+          clickStartedAt = performance.now();
+          await page.evaluate(id => {
+            window.fnCheckCartIn("", "", "", `inIDX=${encodeURIComponent(id)}&inCount=1`);
+          }, productId);
+          clickCompletedAt = performance.now();
+        } else {
+        const stalePopup = rankedStock &&
+          await page.locator(`#popupContact ${selectors.manyAddWrap}:visible`).first().count() > 0;
+        if (stalePopup || attempt > 1) {
+          const shouldHardReset = stalePopup || (attempt - 1) % hardResetEvery === 0;
 
           if (shouldHardReset) {
             await resetCheonyuBulkListPage(
@@ -3109,7 +3339,7 @@ async function clickBulkCartAndConfirm(
               signal,
             );
           } else {
-            await closeCheonyuOptionPopup(page);
+            await closeCheonyuOptionPopup(page, { discardSelection: rankedStock });
           }
         }
 
@@ -3171,10 +3401,7 @@ async function clickBulkCartAndConfirm(
           config,
           signal,
         );
-        const selectionStableAt = performance.now();
-
-        const popupWaitTimeoutMs =
-          attempt <= 5 ? 30000 : attempt <= 10 ? 45000 : 60000;
+        selectionStableAt = performance.now();
 
         /** 실제 클릭 전에 scroll/actionability 대기를 먼저 끝낸다. */
         await bulkButton.click({
@@ -3206,12 +3433,13 @@ async function clickBulkCartAndConfirm(
             (attempt > 1 ? ` (${attempt}차 시도)` : ""),
           );
 
-        const clickStartedAt = performance.now();
+        clickStartedAt = performance.now();
 
         await bulkButton.click({
           timeout: config.navigationTimeoutMs,
         });
-        const clickCompletedAt = performance.now();
+        clickCompletedAt = performance.now();
+        }
 
         /**
          * 목록에서는 판매 중으로 표시되지만
@@ -3276,7 +3504,12 @@ async function clickBulkCartAndConfirm(
           effectivePopupWaitTimeoutMs,
           activeRequestedProducts.length,
           pageNo,
-        );
+        ).catch(error => {
+          if (!rankedStock || error.name !== "TimeoutError") throw error;
+          throw markSiteError(error, {
+            retryable: false, code: "CHEONYU_POPUP_STOCK_TIMEOUT", stage: "cheonyu-popup",
+          });
+        });
 
         if (!popupReadiness.completeCoverage) {
           logCheonyuWarn(
@@ -3337,6 +3570,30 @@ async function clickBulkCartAndConfirm(
           activeRequestedProducts,
           submitToCart,
         );
+        const ambiguousOptionRows = popupOptionRows.filter(row => row.optionKind === "unknown");
+        const ambiguousProductIds = [...new Set(ambiguousOptionRows.map(row => String(row.productId)))]
+          .filter(productId => activeRequestedProducts.some(product => String(product.productId) === productId));
+        if (ambiguousProductIds.length) {
+          throw markSiteError(new Error(`천유 상품의 옵션 구성을 확정하지 못했습니다: ${ambiguousProductIds.join(", ")}`), {
+            retryable: false, code: "OPTION_CLASSIFICATION_AMBIGUOUS", stage: "cheonyu-popup",
+            details: { excludedProductIds: ambiguousProductIds, optionRows: ambiguousOptionRows.map(row => ({
+              productId: row.productId, rawOptionId: row.rawOptionId, rawOptionText: row.rawOptionText,
+              optionKind: row.optionKind, optionClassificationReason: row.optionClassificationReason,
+            })) },
+          });
+        }
+        if (openByProductId) {
+          const productId = String(activeRequestedProducts[0].productId);
+          if (!popupOptionRows.length || popupOptionRows.some(row =>
+            row.productId !== productId || !row.complete || row.productMatchMode !== "dom-id" ||
+            !row.explicitProductIds.includes(productId))) {
+            throw markSiteError(new Error(`상품번호 ${productId}와 옵션 팝업의 상품 식별자가 일치하지 않습니다.`), {
+              retryable: false, code: "CHEONYU_POPUP_COVERAGE_INCOMPLETE", stage: "cheonyu-popup",
+              details: { identificationStage: "product-id-popup-mapping", expectedProductIds: [productId],
+                missingPopupProductIds: [productId] },
+            });
+          }
+        }
         rememberCheonyuPopupStockUnits(
           popupWorkloadTracker,
           popupOptionRows,
@@ -3477,11 +3734,14 @@ async function clickBulkCartAndConfirm(
         const loadedRequestedProducts = activeRequestedProducts.filter(
           (product) => parsedProductIds.has(String(product.productId)),
         );
+        const verifiedSingleIds = new Set(popupOptionRows
+          .filter(row => row.optionClassificationReason === MATCHED_DEFAULT_OPTION_STOCK)
+          .map(row => String(row.productId)));
         const optionUnavailableProductIds = loadedRequestedProducts
           .filter(
             (product) =>
-              !Array.isArray(product.cartRequests) ||
-              product.cartRequests.length < 1,
+              !verifiedSingleIds.has(String(product.productId)) &&
+              (!Array.isArray(product.cartRequests) || product.cartRequests.length < 1),
           )
           .filter((product) => {
             const productRows = popupOptionRows.filter(
@@ -3511,7 +3771,8 @@ async function clickBulkCartAndConfirm(
 
         const selectableRequestedProducts = loadedRequestedProducts.filter(
           (product) =>
-            !unavailableProductIds.has(String(product.productId)),
+            !unavailableProductIds.has(String(product.productId)) &&
+            !verifiedSingleIds.has(String(product.productId)),
         );
         const completePopupProductIds = loadedRequestedProducts
           .filter((product) => {
@@ -3542,7 +3803,7 @@ async function clickBulkCartAndConfirm(
         };
 
         if (selectableRequestedProducts.length < 1) {
-          await closeCheonyuOptionPopup(page);
+          await closeCheonyuOptionPopup(page, { discardSelection: rankedStock });
           return {
             page: pageNo,
             mode:
@@ -3569,7 +3830,7 @@ async function clickBulkCartAndConfirm(
         }
 
         if (!submitToCart) {
-          await closeCheonyuOptionPopup(page);
+          await closeCheonyuOptionPopup(page, { discardSelection: rankedStock });
           return {
             page: pageNo,
             mode: "popup-stock-direct",
@@ -3822,7 +4083,7 @@ async function clickBulkCartAndConfirm(
         maxAttempts,
         signal,
         shouldRetry: (error) =>
-          !(isAuthenticatedNewOptionProbe(config) &&
+          !((rankedStock || isAuthenticatedNewOptionProbe(config)) &&
             (isRecoverableStickySessionError(error) || isTerminalStickyConnectionError(error))) &&
           isRetryableSiteError(error, {
             signal,
@@ -3869,7 +4130,17 @@ async function clickBulkCartAndConfirm(
     lastError = error;
   }
 
-  if (lastError?.code || (isAuthenticatedNewOptionProbe(config) &&
+  if (rankedStock && lastError?.code === "CHEONYU_POPUP_STOCK_TIMEOUT") {
+    throwIfAborted(signal);
+    await closeCheonyuOptionPopup(page, { discardSelection: true });
+    return {
+      mode: "popup-stock-timeout", loadedProductIds: [],
+      unavailableProductIds: requestedProducts.filter(product => product.unavailableInCart)
+        .map(product => String(product.productId)),
+    };
+  }
+
+  if (lastError?.code || ((rankedStock || isAuthenticatedNewOptionProbe(config)) &&
       (isRecoverableStickySessionError(lastError) || isTerminalStickyConnectionError(lastError)))) {
     throw lastError;
   }
@@ -4500,6 +4771,12 @@ async function collectCheonyuRestockPopup(page, product, config, signal) {
     }
     throwIfAborted(signal);
     const rows = await parseAndPreparePopupOptions(page, product.page, config, [product], false);
+    if (rows.some(row => row.optionKind === "unknown")) {
+      throw markSiteError(new Error(`재입고 상품 ${product.productId}의 옵션 구성을 확정하지 못했습니다.`), {
+        retryable: false, code: "OPTION_CLASSIFICATION_AMBIGUOUS", stage: "cheonyu-popup",
+        details: { excludedProductIds: [String(product.productId)] },
+      });
+    }
     if (!rows.length || rows.some(row => row.productId !== String(product.productId) || !row.complete || row.productMatchMode === "unresolved")) {
       throw new Error(`재입고 상품 ${product.productId}의 팝업 재고가 불완전합니다. 확인 기록은 갱신하지 않습니다.`);
     }
@@ -4511,9 +4788,9 @@ async function collectCheonyuRestockPopup(page, product, config, signal) {
 
 module.exports = {
   collectCheonyuRestockPopup,
-  collectCheonyuPopupStock: (page, pageNo, config, products, signal) =>
+  collectCheonyuPopupStock: (page, pageNo, config, products, signal, { recoverDeferredPage } = {}) =>
     addCheonyuProductBatchesToCart(page, pageNo, { ...config, popupInventoryOnly: true }, products, signal,
-      { popupStockMode: true, popupOnly: true }),
+      { popupStockMode: true, popupOnly: true, recoverDeferredPage }),
   CHEONYU_SITE,
   buildListUrl,
   bulkAddPages,

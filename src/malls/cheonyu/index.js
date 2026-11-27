@@ -3,6 +3,7 @@
 
 const { performance } = require("node:perf_hooks");
 const { chromium } = require("playwright");
+const { requireProxy } = require("../../utils/required-proxy");
 const { createCollectionProxy, monitorCollectionSession } = require("../../utils/collection-proxy");
 const {
   classifyCollectionFailure,
@@ -373,6 +374,10 @@ async function runCheonyu(
     signal,
   } = {},
 ) {
+  requireProxy(config.proxy, "천유 수집");
+  if (Array.isArray(config.proxyRotation)) {
+    for (const item of config.proxyRotation) requireProxy(item?.proxy, "천유 순환 프록시");
+  }
   const startedAt = performance.now();
   const stickyCollection = ["shortTerm", "inventory"].includes(config.collectionKind);
   if (config.collectionKind === "shortTerm") {

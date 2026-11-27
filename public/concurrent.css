@@ -65,6 +65,21 @@
   width: 100%;
 }
 
+.run-workers {
+  display: grid;
+  gap: 6px;
+  list-style: none;
+  padding: 0;
+  margin: 12px 0;
+}
+
+.run-workers li {
+  padding: 8px 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  overflow-wrap: anywhere;
+}
+
 @media (max-width: 720px) {
   .run-card {
     padding: 16px;
@@ -89,5 +104,20 @@
   min-height: 0;
   padding: 0;
   vertical-align: middle;
+}
+
+#lifecycleAccounts {
+  max-height: 12rem;
+  overflow-y: auto;
+  gap: 6px;
+}
+
+#lifecycleSurplusExclusion {
+  align-self: flex-start;
+}
+
+#lifecycleSurplusExclusion[aria-pressed="true"] {
+  border-color: var(--primary);
+  background: color-mix(in oklab, var(--surface-soft) 76%, var(--primary) 24%);
 }
 

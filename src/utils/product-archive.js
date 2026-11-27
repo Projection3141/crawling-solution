@@ -816,6 +816,16 @@ function mergeProduct(
     };
   }
 
+  const incomingOptions = normalizeOptions(incoming.options);
+  const detailSingle = source === "detail" && incoming.sourceMall === "cheonyu" &&
+    incomingProduct?.optionTypeObserved === true && incoming.type === "SINGLE" &&
+    Object.keys(incomingOptions).length === 0;
+  const detailSingleStockObserved = detailSingle && includeDetailOptionStock && inventoryObserved &&
+    incomingProduct?.matchedDefaultOptionStock === true &&
+    Number.isSafeInteger(incoming.stockQuantity) && incoming.stockQuantity >= 0;
+  const detailSingleObserved = detailSingle &&
+    (detailSingleStockObserved || hasFiniteArchiveNumber(incoming.originalPrice));
+
   const isNew = !existingProduct;
   const result = existingProduct
     ? cloneJson(existingProduct)
@@ -857,7 +867,9 @@ function mergeProduct(
         continue;
       }
 
-      if (!canUpdateProductField(source, field, incoming[field])) {
+      const verifiedSingleStockField = detailSingleStockObserved &&
+        ["stockQuantity", "stockStatus", "saleStatus"].includes(field);
+      if (!verifiedSingleStockField && !canUpdateProductField(source, field, incoming[field])) {
         continue;
       }
 
@@ -882,19 +894,21 @@ function mergeProduct(
     result.options = {};
   }
 
-  const incomingOptions = normalizeOptions(incoming.options);
-
-  /** 일반 수집에서 SINGLE로 확인된 상품만 옵션 배열을 비운다. */
+  /** 재고 또는 정상 상세에서 SINGLE로 확인한 경우에만 과거 옵션을 비운다. */
   if (
-    ["general", "inventory"].includes(source) &&
-    inventoryObserved &&
-    incoming.type === "SINGLE" &&
-    Object.keys(incomingOptions).length === 0
+    detailSingleObserved ||
+    (["general", "inventory"].includes(source) &&
+      inventoryObserved &&
+      incoming.type === "SINGLE" &&
+      Object.keys(incomingOptions).length === 0)
   ) {
     if (Object.keys(result.options).length > 0) {
       result.options = {};
       stats.changedFieldCount += 1;
       changed = true;
+    }
+    if (detailSingleObserved) {
+      changed = setChangedField(result, "type", "SINGLE", stats) || changed;
     }
   } else {
     for (const [optionKey, incomingOption] of Object.entries(incomingOptions)) {
@@ -1092,6 +1106,61 @@ function readProductArchive() {
   return runWithArchiveLock(() => readArchiveUnlocked());
 }
 
+/** 확인한 천유 옵션 바코드만 기존 상품 아카이브에 반영한다. */
+function updateCheonyuOptionBarcodes(rows) {
+  return runWithArchiveLock(async () => {
+    const archive = await readArchiveUnlocked();
+    const missingProducts = new Set();
+    const stats = {
+      updatedOptionCount: 0,
+      newOptionCount: 0,
+      unchangedOptionCount: 0,
+      skippedOptionCount: 0,
+      missingProductCount: 0,
+    };
+
+    for (const row of rows) {
+      const productId = normalizeText(row?.productId);
+      const optionId = normalizeText(row?.optionId);
+      const barcode = normalizeText(row?.barcode);
+      if (!productId || !/^\d+$/.test(optionId) || !/[1-9]/.test(optionId) || !/^\d{13}$/.test(barcode)) {
+        stats.skippedOptionCount++;
+        continue;
+      }
+
+      const productKey = getProductArchiveKey({ productId, sourceMall: "cheonyu" });
+      const product = archive.products[productKey];
+      if (!product) {
+        missingProducts.add(productId);
+        continue;
+      }
+
+      const existing = product.options[optionId];
+      if (existing) {
+        if (existing.barcode === barcode) {
+          stats.unchangedOptionCount++;
+        } else {
+          existing.barcode = barcode;
+          stats.updatedOptionCount++;
+        }
+        continue;
+      }
+
+      const nameKo = normalizeText(row.optionText);
+      if (!nameKo) {
+        stats.skippedOptionCount++;
+        continue;
+      }
+      product.options[optionId] = { ...createEmptyOption(optionId), nameKo, barcode };
+      stats.newOptionCount++;
+    }
+
+    stats.missingProductCount = missingProducts.size;
+    if (stats.updatedOptionCount || stats.newOptionCount) await writeArchiveUnlocked(archive);
+    return stats;
+  });
+}
+
 /**
  * 상품 배열을 productId와 optionId 기준으로 통합 archive에 병합한다.
  * 버전별 archive에는 상품 필드를 유지한 쇼핑몰별 배열을 저장한다.
@@ -1218,5 +1287,6 @@ module.exports = {
   archiveToProductArray,
   archiveToTranslationItems,
   readProductArchive,
+  updateCheonyuOptionBarcodes,
   updateProductArchive,
 };

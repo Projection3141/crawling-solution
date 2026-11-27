@@ -133,20 +133,20 @@
                   <label class="field">
                     <span>계정 선택</span>
                     <select id="accountSelect" name="accountSelect">
-                      <option value="">.env 계정 사용</option>
+                      <option value="">등록 계정 선택</option>
                     </select>
                     <small id="accountHelp">
-                      등록된 계정을 선택하거나, 선택하지 않으면 공통 .env 계정을 사용합니다.
+                      계정을 한 개 이상 등록한 뒤 수집에 사용할 계정을 선택하세요.
                     </small>
                   </label>
 
                   <label class="field">
                     <span>시작 프록시 설정</span>
                     <select id="cheonyuProxyProfileSelect" name="proxyProfileId">
-                      <option value="">프록시 사용 안 함</option>
+                      <option value="">프록시 선택 (필수)</option>
                     </select>
                     <small id="cheonyuProxyHelp">
-                      선택한 프록시부터 시작하며, 목록 수집의 교체 간격은 고급 공통 설정에서 지정합니다.
+                      천유 수집과 계정 생성에는 프록시 선택이 필수입니다. 목록 수집의 교체 간격은 고급 공통 설정에서 지정합니다.
                     </small>
                   </label>
 
@@ -174,8 +174,8 @@
                   <label class="field">
                     <span>수집 브라우저 표시</span>
                     <select id="browserMode" name="browserMode">
-                      <option value="show" selected>브라우저 표기(이미지 O)</option>
-                      <option value="show-no-images">브라우저 표기(이미지 X)</option>
+                      <option value="show">브라우저 표기(이미지 O)</option>
+                      <option value="show-no-images" selected>브라우저 표기(이미지 X)</option>
                       <option value="hide">브라우저 미표기</option>
                     </select>
                     <small>이미지 X는 창을 표시하면서 이미지 다운로드를 차단합니다. CSS는 유지합니다.</small>
@@ -324,7 +324,7 @@
                   <h2>새 수집(신규)</h2>
                 </div>
               </div>
-              <p class="env-hint">재고 파악, 이번 달·지난달 새 제품 수집, 품절·재입고 확인을 실행합니다.</p>
+              <p class="env-hint">재고 파악, 새 제품 수집, 품절·재입고 확인을 실행합니다.</p>
               <form id="lifecycleForm" class="collector-form">
                 <div class="form-grid">
                   <label class="field"><span>수집 분류</span>
@@ -340,16 +340,25 @@
                     </select>
                     <small>환경설정에서 공급자와 인증정보를 등록하세요. 비로그인은 회전 연결, 로그인은 60분 스티키 세션을 자동 적용합니다.</small>
                   </label>
-                  <label class="field"><span>천유 로그인 계정</span><select id="lifecycleAccount">
-                      <option value="">공통 .env 계정 사용</option>
-                    </select><small>재고 파악·상품 변동 확인에 필요합니다. 새 제품 수집은 옵션 바코드를 확인할 때만 사용하며, 계정이 없으면 옵션 상품은
-                      보류됩니다.</small></label>
-                  <label id="lifecycleBestField" class="field"><span>재고 파악 세부항목</span><select id="lifecycleBest">
+                  <label id="lifecycleAccountField" class="field"><span>천유 로그인 계정</span><select id="lifecycleAccount">
+                      <option value="">등록 계정 선택</option>
+                    </select><small>등록된 천유 계정을 선택해야 실행할 수 있습니다. 새 제품 수집은 목록·상세를 비로그인으로 읽고,
+                      옵션 바코드를 확인할 때 선택한 계정으로 로그인합니다.</small></label>
+                  <div id="lifecycleAccountsField" class="field" role="group" aria-labelledby="lifecycleAccountsLabel" hidden>
+                    <span id="lifecycleAccountsLabel">천유 로그인 계정</span>
+                    <div id="lifecycleAccounts" class="account-list"></div>
+                    <small id="lifecycleAccountsHelp"></small>
+                  </div>
+                  <div id="lifecycleBestField" class="field"><label for="lifecycleBest"><span>재고 파악 세부항목</span><select id="lifecycleBest">
                       <option value="attention">주목받는 베스트</option>
                       <option value="stationery">문구점 베스트</option>
                       <option value="snack">과자 베스트</option>
                       <option value="popular">인기상품</option>
                     </select><small id="lifecycleBestHelp">선택한 베스트 목록의 전체 상품·옵션 재고를 팝업으로 확인합니다.</small></label>
+                    <button id="lifecycleSurplusExclusion" class="secondary-button compact" type="button"
+                      aria-pressed="false" aria-describedby="lifecycleSurplusExclusionHelp" hidden disabled>이전 수집 재고 여유상품 제외</button>
+                    <small id="lifecycleSurplusExclusionHelp" hidden>다음 한 번만 적용합니다. 이전에 1,000위까지는 합계 재고 200개 이상, 1,001위부터는 100개 이상으로 확인된 상품을 팝업 조회와 결과 파일에서 제외합니다.</small>
+                  </div>
                   <label id="lifecycleChangeField" class="field" hidden><span>상품 변동 세부항목</span><select
                       id="lifecycleChange">
                       <option value="soldOut">품절</option>
@@ -357,13 +366,22 @@
                       <option value="restock90">재입고 (최근 90일)</option>
                     </select><small id="lifecycleChangeHelp"></small></label>
                   <div class="field"><span id="lifecycleScopeLabel">수집 범위</span>
-                    <input id="lifecycleProductLimit" type="number" min="1" max="9007199254740991" step="1"
+                    <select id="lifecycleNewProductScope" aria-labelledby="lifecycleScopeLabel" hidden disabled>
+                      <option value="recentMonths">신규 출시(2달)</option>
+                      <option value="productIds">상품 번호로 선택</option>
+                    </select>
+                    <label id="lifecycleNewProductIdsField" hidden for="lifecycleNewProductIds"><span>상품 번호</span>
+                      <textarea id="lifecycleNewProductIds" rows="3" placeholder="예: 93213, 97382"
+                        aria-describedby="lifecycleNewProductIdsHelp" disabled></textarea>
+                      <small id="lifecycleNewProductIdsHelp">상품 번호를 쉼표로 구분해 최대 50개 입력하세요. 중복 번호는 한 번만 수집합니다.</small>
+                    </label>
+                    <input id="lifecycleProductLimit" type="number" min="100" max="9007199254740900" step="100"
                       aria-labelledby="lifecycleScopeLabel" aria-describedby="lifecycleScope" required hidden disabled />
                     <p id="lifecycleScope" class="form-note"></p>
                   </div>
                   <label class="field"><span>수집 브라우저 표시</span><select id="lifecycleBrowser">
                       <option value="show">브라우저 표기(이미지 O)</option>
-                      <option value="show-no-images">브라우저 표기(이미지 X)</option>
+                      <option value="show-no-images" selected>브라우저 표기(이미지 X)</option>
                       <option value="hide">브라우저 미표기</option>
                     </select></label>
                   <label class="field"><span>상품 상세 요청 간격(ms)</span><input id="lifecycleDelay" type="number" min="0"
@@ -383,7 +401,6 @@
                         class="secondary-button compact">폴더 선택</button></div>
                   </div>
                 </div>
-                <p class="form-note">재입고는 처음에는 선택 기간 전체를 확인하고, 이후에는 마지막 확인 기록 이후의 상품만 확인합니다. 확인 기록은 계정·기간별로 저장됩니다.</p>
                 <div class="form-actions"><button id="lifecycleSubmit" class="primary-button" type="submit">수집 실행
                     추가</button></div>
                 <p id="lifecycleMessage" class="form-note" role="status"></p>
@@ -434,9 +451,9 @@
                 <label class="field">
                   <span>천유 프록시</span>
                   <select id="cartCheonyuProxyProfileSelect">
-                    <option value="">프록시 사용 안 함</option>
+                    <option value="">프록시 선택 (필수)</option>
                   </select>
-                  <small>위에서 등록한 프록시 중 장바구니 작업에 사용할 항목입니다.</small>
+                  <small>천유 장바구니 작업에는 프록시가 필수입니다. 과자생각만 선택한 작업은 기존 방식으로 실행됩니다.</small>
                 </label>
 
                 <label class="field">
@@ -491,9 +508,25 @@
               <div class="section-heading">
                 <div>
                   <h2>테스트</h2>
-                  <p class="env-hint">URL과 프록시를 선택해 페이지에 접속할 수 있는지 확인합니다.</p>
+                  <p class="env-hint">접속을 확인하고 수집 작업을 실행합니다.</p>
                 </div>
               </div>
+              <section class="upload-api-settings" aria-label="브라우저 테스트">
+                <h3>브라우저 테스트</h3>
+                <p class="env-hint">선택한 테스트 프록시로 엽니다. PC Chrome은 별도 임시 프로필에서 수동으로 사용합니다.</p>
+                <form id="browserTestForm">
+                  <label class="field" for="browserTestUrl">
+                    <span>브라우저에서 열 URL</span>
+                    <input id="browserTestUrl" type="url" required maxlength="4096" spellcheck="false"
+                      value="https://www.cheonyu.com/member/login.html" placeholder="https://www.cheonyu.com" />
+                  </label>
+                  <div class="form-actions">
+                    <button id="browserTestChromium" type="button" class="secondary-button">기존 Chromium 열기</button>
+                    <button id="browserTestChrome" type="button" class="secondary-button">PC Chrome 열기</button>
+                  </div>
+                  <p id="browserTestStatus" class="form-note" role="status" aria-live="polite"></p>
+                </form>
+              </section>
               <form id="connectionTestForm">
                 <div class="form-grid">
                   <label class="field wide-field" for="connectionTestUrl">
@@ -504,9 +537,9 @@
                   <label class="field" for="connectionTestProxy">
                     <span>프록시</span>
                     <select id="connectionTestProxy">
-                      <option value="">프록시 사용 안 함 (내 IP)</option>
+                      <option value="">프록시 미선택 (천유는 실행 불가)</option>
                     </select>
-                    <small>환경설정에서 등록한 프록시입니다. 어떤 사이트든 선택한 프록시로 테스트합니다.</small>
+                    <small>천유 URL은 프록시 선택이 필수입니다. 다른 사이트 URL은 프록시 미선택으로 직접 테스트할 수 있습니다.</small>
                   </label>
                   <label class="field" for="connectionTestBrowserMode">
                     <span>테스트 브라우저</span>
@@ -535,6 +568,28 @@
               </form>
               <p class="env-hint">최근 결과 10개를 표시하고 진단 결과는 파일로 자동 저장합니다. URL의 쿼리와 인증정보는 기록에서 숨깁니다.</p>
               <div id="connectionTestResults" class="run-list" aria-label="접속 테스트 결과"></div>
+              <section class="upload-api-settings" aria-labelledby="optionBarcodeTitle">
+                <h3 id="optionBarcodeTitle">옵션상품 바코드 수집</h3>
+                <p class="env-hint">천유 전체 상품 목록에서 장바구니에 담을 수 있는 옵션을 하나씩 담습니다. 10페이지씩 옵션 바코드를 아카이브에 반영한 후 이번 작업이 담은 행을 정리합니다.</p>
+                <form id="optionBarcodeForm">
+                  <div class="form-grid">
+                    <label class="field" for="optionBarcodeAccount">
+                      <span>첫 번째 천유 계정</span>
+                      <select id="optionBarcodeAccount" required>
+                        <option value="">천유 계정 선택</option>
+                      </select>
+                      <small id="optionBarcodeAccountsNote">같은 계정으로 새 브라우저에서 재시도한 후 다른 등록 계정을 사용합니다.</small>
+                    </label>
+                  </div>
+                  <p class="env-hint">위 접속 테스트에서 프록시를 선택하세요. 브라우저 표시 설정도 함께 사용합니다.</p>
+                  <div class="form-actions">
+                    <button id="optionBarcodeStart" type="submit" class="primary-button">바코드 수집 시작</button>
+                    <button id="optionBarcodeCancel" type="button" class="danger-button" hidden>수집 취소</button>
+                  </div>
+                  <p id="optionBarcodeStatus" class="form-note" role="status" aria-live="polite"></p>
+                  <p id="optionBarcodeSummary" class="env-hint"></p>
+                </form>
+              </section>
               <section class="upload-api-settings" aria-label="브랜드 수집">
                 <h3>브랜드 수집</h3>
                 <p class="env-hint">천유에 로그인하여 브랜드별 스마트스토어 등록용 엑셀을 저장합니다.</p>
@@ -543,7 +598,7 @@
                       <option value="">계정 선택</option>
                     </select></label>
                 </div>
-                <p class="env-hint">위의 테스트 프록시와 브라우저 표시 설정을 사용합니다. 계정·프록시에 관계없이 앱 전체 하루 10회(한국 시간 자정 초기화). 요청 후 실패하거나 앱이
+                <p class="env-hint">위의 테스트 프록시 선택이 필수이며 브라우저 표시 설정도 공유합니다. 계정·프록시에 관계없이 앱 전체 하루 10회(한국 시간 자정 초기화). 요청 후 실패하거나 앱이
                   종료돼도 사용 횟수는 유지됩니다.</p>
                 <div class="form-actions">
                   <button id="brandRefresh" type="button" class="secondary-button">브랜드 목록 불러오기</button>
@@ -578,7 +633,7 @@
               </section>
               <section class="upload-api-settings" aria-label="상품 정보 수집(커머스)">
                 <h3>상품 정보 수집(커머스)</h3>
-                <p class="env-hint">천유 커머스센터 전용 계정으로 상품을 조회합니다. 결과는 별도 JSON 파일로 저장하며, 이미지는 원본 주소만 기록합니다.</p>
+                <p class="env-hint">위 접속 테스트에서 선택한 프록시로 천유 커머스센터에 접속합니다. 프록시를 먼저 선택하세요. 결과는 별도 JSON 파일로 저장하며, 이미지는 원본 주소만 기록합니다.</p>
                 <form id="commerceForm" class="collector-form">
                   <div class="form-grid">
                     <label class="field"><span>커머스 ID</span><input id="commerceId" required autocomplete="off"
@@ -597,7 +652,7 @@
               </section>
               <section class="upload-api-settings" aria-label="천유 상품 HTML 직접 요청">
                 <h3>천유 상품 HTML 직접 요청</h3>
-                <p class="env-hint">브라우저 없이 상품 한 개의 HTML만 요청합니다. 위에서 선택한 프록시를 사용하며 로그인은 하지 않습니다. 로그인 화면·접근 거부 응답은 상품으로
+                <p class="env-hint">브라우저 없이 상품 한 개의 HTML만 요청합니다. 위의 프록시 선택이 필수이며 로그인은 하지 않습니다. 로그인 화면·접근 거부 응답은 상품으로
                   처리하지 않습니다.</p>
                 <form id="productHtmlTestForm">
                   <label class="field" for="productHtmlTestUrl">
@@ -936,25 +991,26 @@
         </button>
       </div>
 
-      <div class="collector-form">
-        <label class="field" for="autoSignupDailyCount">
-          <span>하루 생성 개수</span>
 
-          <input id="autoSignupDailyCount" type="number" min="1" max="144" step="1" value="5" required />
+<div class="collector-form">
+  <p id="autoSignupCountHelp" class="modal-help">
+    하루 생성 목표는 매일 00시(한국 시간)에
+    0~4회 중 무작위로 결정됩니다.
+  </p>
 
-          <small id="autoSignupCountHelp">
-            10분 간격으로 계정을 한 개씩 생성합니다.
-          </small>
-        </label>
+  <p class="modal-help">
+    계정 생성 간격은 2분~2시간 사이에서 매번 무작위로 결정됩니다.
+    다음 날부터는 09:00~18:00 사이의 무작위 시각에 시작합니다.
+  </p>
 
-        <p class="modal-help">
-          실행 시각을 기준으로 첫 번째 작업을 시작하고,
-          이후 10분마다 반복합니다.
-          하루 목표에 도달하면 다음 날 같은 시각부터 재개합니다.
-        </p>
+  <p
+    id="autoSignupModalMessage"
+    class="form-note"
+    role="status"
+    aria-live="polite"
+  ></p>
+</div>
 
-        <p id="autoSignupModalMessage" class="form-note" role="status" aria-live="polite"></p>
-      </div>
 
       <div class="modal-actions">
         <button id="cancelAutoSignupModalButton" type="button" class="secondary-button">
@@ -971,7 +1027,9 @@
 
   <script src="./collection-upload-log-view.js"></script>
   <script src="./html-product-test-view.js"></script>
+  <script src="./browser-test-view.js"></script>
   <script src="./connection-test-view.js"></script>
+  <script src="./option-barcode-view.js"></script>
   <script src="./brand-collection-view.js"></script>
   <script src="./commerce-collection-view.js"></script>
   <script src="./lifecycle-collection-view.js"></script>

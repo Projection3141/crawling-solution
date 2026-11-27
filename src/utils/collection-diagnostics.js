@@ -98,6 +98,10 @@ function recordDiagnostic(event, details) {
   storage.getStore()?.record(event, details);
 }
 
+function getCollectionDiagnosticRecorder() {
+  return storage.getStore()?.record;
+}
+
 function describeDiagnosticPage(page) {
   try {
     const contextInfo = contexts.get(page?.context?.());
@@ -176,6 +180,6 @@ function registerDiagnosticContext(context, proxy) {
 
 module.exports = {
   createSanitizer,
-  createCollectionDiagnostics, recordDiagnostic, registerDiagnosticContext,
+  createCollectionDiagnostics, getCollectionDiagnosticRecorder, recordDiagnostic, registerDiagnosticContext,
   describeDiagnosticPage, describeDiagnosticContext,
 };

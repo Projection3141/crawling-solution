@@ -53,6 +53,7 @@
     function payload() {
       const account = getAccounts().find(item => item.id === q('brandAccount').value);
       if (!account) throw new Error('등록한 천유 계정을 선택하세요.');
+      if (!q('connectionTestProxy').value) throw new Error('위 접속 테스트에서 천유 브랜드 작업에 사용할 프록시를 먼저 선택하세요.');
       return { accountId: account.loginId, accountPw: account.password, proxyProfileId: q('connectionTestProxy').value,
         showBrowser: q('connectionTestBrowserMode').value === 'show', variant: q('brandVariant').value };
     }

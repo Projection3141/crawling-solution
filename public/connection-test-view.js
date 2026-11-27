@@ -12,11 +12,12 @@
     const results = document.querySelector("#connectionTestResults");
     let running = false;
     const htmlView = window.createHtmlProductTestView?.({ document, getApi });
+    const browserView = window.createBrowserTestView?.({ document, getApi });
 
     function setProxies(profiles) {
       const selected = proxy.value;
       proxy.replaceChildren();
-      for (const profile of [{ id: "", name: "프록시 사용 안 함 (내 IP)" }, ...profiles]) {
+      for (const profile of [{ id: "", name: "프록시 미선택 (천유는 실행 불가)" }, ...profiles]) {
         const option = document.createElement("option");
         option.value = profile.id;
         option.textContent = profile.server ? `${profile.name} · ${profile.server}` : profile.name;
@@ -74,6 +75,16 @@
     async function submit(event) {
       event.preventDefault();
       if (running) return;
+      let cheonyuTarget = false;
+      try {
+        const host = new URL(url.value.trim()).hostname.toLowerCase().replace(/\.$/, "");
+        cheonyuTarget = host === "cheonyu.com" || host.endsWith(".cheonyu.com");
+      } catch { /* Invalid destinations are rejected by the form or main process. */ }
+      if (cheonyuTarget && !proxy.value) {
+        status.textContent = "천유 접속 테스트에 사용할 프록시를 먼저 선택하세요.";
+        proxy.focus();
+        return;
+      }
       running = true;
       const controls = [url, proxy, browserMode, checkEgress, checkTunnel, button].filter(Boolean);
       for (const control of controls) control.disabled = true;
@@ -100,6 +111,6 @@
       }
     }
 
-    return { setProxies, bindEvents: () => { form.addEventListener("submit", submit); htmlView?.bindEvents(); } };
+    return { setProxies, bindEvents: () => { form.addEventListener("submit", submit); htmlView?.bindEvents(); browserView?.bindEvents(); } };
   };
 })();

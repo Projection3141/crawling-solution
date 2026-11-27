@@ -14,6 +14,36 @@ async function listen(server) {
   return `http://127.0.0.1:${server.address().port}`;
 }
 
+test("직접 연결 테스트의 HTTP 리다이렉트·하위 리소스·새 창도 천유에는 도달하지 않는다", async t => {
+  let cheonyuRequests = 0;
+  const server = http.createServer((req, res) => {
+    if ((req.headers.host || '').includes('cheonyu.com')) { cheonyuRequests++; res.end('must not reach'); return; }
+    const requested = new URL(req.url, 'http://fixture.invalid');
+    const base = `http://${requested.searchParams.get('host') || 'cheonyu.com'}:${server.address().port}`;
+    if (requested.pathname === '/redirect') { res.writeHead(302, { Location: '/hop' + requested.search }); res.end(); return; }
+    if (requested.pathname === '/hop' || requested.pathname === '/asset-redirect') { res.writeHead(302, { Location: base + '/blocked' }); res.end(); return; }
+    res.setHeader('Content-Type', 'text/html');
+    res.end(`<script src="/asset-redirect?host=image1.cheonyu.com"></script><script src="${base}/asset.js"></script><img src="${base}/asset.png"><iframe src="${base}/frame"></iframe><script>window.open('/redirect?host=www.cheonyu.com');</script>`);
+  });
+  const address = await listen(server);
+  t.after(() => server.close());
+  const tester = createConnectionTester({ getProxy: () => null, env: {}, browserType: {
+    launch: options => chromium.launch({ ...options, headless: true, args: options.args.map(argument =>
+      argument.startsWith('--host-resolver-rules=') ? `${argument}, MAP * 127.0.0.1` : argument) }),
+  } });
+  t.after(() => tester.close());
+  for (const host of ['cheonyu.com', 'www.cheonyu.com', 'image1.cheonyu.com', 'IMAGE1.CHEONYU.COM.']) {
+    const redirected = await tester.run({ url: address + '/redirect?host=' + encodeURIComponent(host), showBrowser: false });
+    assert.equal(redirected.success, false, JSON.stringify({ redirected, cheonyuRequests }));
+    assert.equal(redirected.errorCode, 'CHEONYU_PROXY_REQUIRED');
+    assert.equal(cheonyuRequests, 0);
+  }
+  const resources = await tester.run({ url: address + '/resources', showBrowser: false });
+  assert.equal(resources.success, false);
+  assert.equal(resources.errorCode, 'CHEONYU_PROXY_REQUIRED');
+  assert.equal(cheonyuRequests, 0);
+});
+
 test("실제 브라우저: 직접 연결, 인증 프록시, 리다이렉트, HTTP 거절, CONNECT 실패", async (t) => {
   const origin = http.createServer((_req, res) => {
     res.writeHead(200, { "Content-Type": "text/html" });
@@ -183,6 +213,7 @@ test("실제 화면: 사이드바·프록시 갱신·중복 방지·결과 비�
   await page.waitForFunction(() => document.querySelector("#connectionTestStatus").textContent.includes("테스트용 IPC 오류"));
   assert.equal(await page.locator("#connectionTestButton").isEnabled(), true);
   assert.equal(await page.locator('#productHtmlCompareBrowser').isChecked(), false);
+  await page.locator('#connectionTestProxy').selectOption('p1');
   await page.locator('#productHtmlTestUrl').fill('66658');
   await page.locator('#productHtmlCompareBrowser').check();
   await page.locator('#productHtmlTestButton').click();

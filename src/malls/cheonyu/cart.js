@@ -4,6 +4,7 @@
 const cheerio = require("cheerio");
 const { sleep, toNumber } = require("../../utils/common");
 const { createHttpStatusError } = require("../../utils/site-safety");
+const { isExplicitNoOptionName } = require("./option-classification");
 const {
   inferBrand,
   inferCategory,
@@ -140,14 +141,18 @@ function parseCartHtml(
     const productName = normalizeProductName(
       item.find(selectors.productName).first().text(),
     );
-    const optionText = normalizeProductName(
-      item
-        .find(selectors.optionItems)
-        .map((__, option) => $(option).text())
-        .get()
-        .filter(Boolean)
-        .join(" / "),
-    );
+    const optionLabels = item.find(selectors.optionItems)
+      .map((__, option) => normalizeProductName($(option).text())).get();
+    const rawOptionText = optionLabels.filter(Boolean).join(" / ");
+    const defaultCount = optionLabels.filter(isExplicitNoOptionName).length;
+    const actualCount = optionLabels.filter(label => label && !isExplicitNoOptionName(label)).length;
+    const optionKind = !optionLabels.length || defaultCount === optionLabels.length ? "single" :
+      optionLabels.some(label => !label) || defaultCount && actualCount ? "unknown" : "option";
+    const optionClassificationReason = !optionLabels.length ? "NO_OPTION_SIGNALS" :
+      defaultCount && actualCount ? "MIXED_DEFAULT_AND_OPTION" :
+      optionLabels.some(label => !label) ? "UNNAMED_OPTION_ROW" :
+      optionKind === "single" ? "EXPLICIT_NO_OPTION" : "VALID_OPTION_LABELS";
+    const optionText = optionKind === "single" ? "" : rawOptionText;
     const requestedQty = toNumber(
       item.find(selectors.requestedQty).first().attr("value"),
     );
@@ -192,7 +197,10 @@ function parseCartHtml(
       productName,
       normalizedName: productName,
       optionText,
-      hasOption: optionText.length > 0,
+      rawOptionText,
+      optionKind,
+      optionClassificationReason,
+      hasOption: optionKind === "unknown" ? null : optionKind === "option",
       optionId: "0",
       submitOptionId: "",
       requestedQty,

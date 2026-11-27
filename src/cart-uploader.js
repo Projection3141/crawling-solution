@@ -4,6 +4,7 @@
 const {
   chromium,
 } = require("playwright");
+const { requireProxy } = require("./utils/required-proxy");
 const {
   installDialogAutoAccept,
   getLightweightLaunchArgs,
@@ -77,6 +78,7 @@ async function runCheonyuCartUpload(
     signal,
   } = {},
 ) {
+  requireProxy(config.proxy, "천유 장바구니");
   const blockController = new AbortController();
   const runSignal = signal
     ? AbortSignal.any([signal, blockController.signal])

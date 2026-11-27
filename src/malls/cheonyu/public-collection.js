@@ -1,4 +1,5 @@
 const { chromium } = require("playwright");
+const { requireProxy } = require("../../utils/required-proxy");
 const { performance } = require("node:perf_hooks");
 const { resolvePageRange, collectListCandidates } = require("./site");
 const { collectCheonyuDetails } = require("./detail");
@@ -24,6 +25,7 @@ function selectLifecycleTargets(products, states, existingIds, config, now = Dat
 
 async function runCheonyuPublic(config, { browserType = chromium, onProgress = () => {},
   onListPage, onDetailPage, signal, deferDetailSuccess = false } = {}) {
+  requireProxy(config.proxy, "천유 수집");
   const startedAt = performance.now();
   const blocked = new AbortController();
   const runSignal = signal ? AbortSignal.any([signal, blocked.signal]) : blocked.signal;

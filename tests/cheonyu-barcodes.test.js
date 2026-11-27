@@ -1,5 +1,5 @@
 const assert = require("node:assert/strict");
-const { mkdtempSync, rmSync, writeFileSync } = require("node:fs");
+const { mkdtempSync, readFileSync, rmSync, writeFileSync } = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const { after, test } = require("node:test");
@@ -231,6 +231,89 @@ test("SINGLE 대표 바코드는 상세페이지에서만 가져오고 옵션 �
     detailItems: [parseDetailHtml(detailHtml("12346", ""), single, config)],
   });
   assert.equal(withoutDetailBarcode.barcode, null);
+});
+
+test("정상 상세에서 단일 상품을 재확인하면 잘못 저장된 옵션만 정리하고 기존 재고를 보존한다", async () => {
+  for (const [id, reason] of [["93264", "EXPLICIT_NO_OPTION"], ["93265", "NO_OPTION_SIGNALS"]]) {
+    await updateProductArchive([{
+      id, sourceMall: "cheonyu", type: "OPTION", inventoryObserved: true,
+      stockQuantity: 67, stockStatus: "IN_STOCK", saleStatus: "ON_SALE",
+      options: [{ id: "117600", nameKo: "", stockQuantity: 67, status: "ON_SALE" }],
+    }], { source: "general" });
+    const single = { ...product(id), hasOptionHint: true };
+    const detail = { ...parseDetailHtml(detailHtml(id, "8800000093264"), single, config),
+      detailOptionKind: "single", detailOptionReason: reason };
+    const [incoming] = await createBackendProducts({
+      collectionMode: "detail", products: [single], detailItems: [detail],
+    });
+    assert.equal(incoming.optionTypeObserved, true);
+    assert.equal(incoming.inventoryObserved, false);
+    assert.equal(incoming.stockQuantity, null);
+    const { currentProducts: [updated] } = await updateProductArchive([incoming], {
+      source: "detail", includeDetailOptionStock: true,
+    });
+    assert.equal(updated.type, "SINGLE");
+    assert.deepEqual(updated.options, []);
+    assert.equal(updated.sku, `CHEONYU-${id}`);
+    assert.equal(updated.barcode, "8800000093264");
+    assert.equal(updated.stockQuantity, 67);
+    assert.equal(updated.stockStatus, "IN_STOCK");
+    assert.equal(updated.saleStatus, "ON_SALE");
+    assert.equal(Object.hasOwn(updated, "optionTypeObserved"), false);
+  }
+  assert.equal(readFileSync(ARCHIVE_PATH, "utf8").includes("optionTypeObserved"), false);
+});
+
+test("불명확하거나 실패한 상세와 임의의 빈 옵션은 기존 실제 옵션을 지우지 않는다", async () => {
+  const cases = [
+    { detailOptionKind: "unknown", detailOptionReason: "OPTION_SIGNALS_UNRESOLVED" },
+    { detailOptionKind: undefined, detailOptionReason: undefined },
+    { detailOptionKind: "single", detailOptionReason: "UNRECOGNIZED_REASON" },
+    { detailOptionKind: "single", detailOptionReason: "EXPLICIT_NO_OPTION", detailError: "상세 확인 실패" },
+    { detailOptionKind: "single", detailOptionReason: "EXPLICIT_NO_OPTION", consumerPrice: 0 },
+  ];
+  for (const [index, overrides] of cases.entries()) {
+    const id = String(93270 + index);
+    await updateProductArchive([{
+      id, sourceMall: "cheonyu", type: "OPTION", inventoryObserved: true,
+      stockQuantity: 67, stockStatus: "IN_STOCK", saleStatus: "ON_SALE",
+      options: [{ id: "117601", nameKo: "블루", stockQuantity: 67, status: "ON_SALE" }],
+    }], { source: "general" });
+    const detail = { ...parseDetailHtml(detailHtml(id, "8800000093270"), product(id), config), ...overrides };
+    const [incoming] = await createBackendProducts({
+      collectionMode: "detail", products: [product(id)], detailItems: [detail],
+    });
+    assert.equal(Object.hasOwn(incoming, "optionTypeObserved"), false);
+    const { currentProducts: [updated] } = await updateProductArchive([incoming], { source: "detail" });
+    assert.equal(updated.type, "OPTION");
+    assert.equal(updated.sku, "");
+    assert.deepEqual(updated.options.map(option => option.id), ["117601"]);
+    assert.equal(updated.options[0].nameKo, "블루");
+    assert.equal(updated.stockQuantity, 67);
+  }
+});
+
+test("한 개의 실제 옵션과 이번 옵션 재고 증거는 단일 상품 관측보다 우선한다", async () => {
+  const id = "93280";
+  const optionProduct = product(id);
+  const inventoryItems = [{ productId: id, hasOption: true, optionId: "117602",
+    optionText: "레드", barcode: "8800000117602", maxStock: 67, stockStatus: "IN_STOCK" }];
+  const detail = { ...parseDetailHtml(detailHtml(id, "8800000093280"), optionProduct, config),
+    detailOptionKind: "single", detailOptionReason: "EXPLICIT_NO_OPTION" };
+  const [incoming] = await createBackendProducts({ collectionMode: "detail",
+    products: [optionProduct], detailItems: [detail], inventoryItems });
+  assert.equal(incoming.type, "OPTION");
+  assert.equal(Object.hasOwn(incoming, "optionTypeObserved"), false);
+  const { currentProducts: [updated] } = await updateProductArchive([incoming], {
+    source: "detail", includeDetailOptionStock: true,
+  });
+  assert.equal(updated.type, "OPTION");
+  assert.equal(updated.sku, "");
+  assert.equal(updated.options.length, 1);
+  assert.equal(updated.options[0].id, "117602");
+  assert.equal(updated.options[0].nameKo, "레드");
+  assert.equal(updated.options[0].barcode, "8800000117602");
+  assert.equal(updated.options[0].stockQuantity, 67);
 });
 
 test("장바구니의 잘못된 길이 바코드를 옵션 바코드로 저장하지 않는다", () => {

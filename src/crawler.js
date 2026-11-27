@@ -256,7 +256,7 @@ function createTranslationInput(result, collectionMode) {
 /** 선택한 쇼핑몰 adapter를 실행하고 공통 CSV/JSON 파일을 저장한다. */
 async function runCollection(
   config,
-  { runId, onProgress = () => { }, signal, openAi, browserType },
+  { runId, onProgress = () => { }, signal, openAi, browserType, workerConfigs, popularSurplusSnapshot, onWorkerLoginTimeout },
 ) {
   throwIfAborted(signal);
   const collectedData = config.inventoryOnly ? keepInventoryData : config.consumerPriceOnly
@@ -313,6 +313,7 @@ async function runCollection(
       coverage = null,
       pageRange = null,
       completedPages,
+      cumulativeCounts,
     } = {}) => {
       throwIfAborted(signal);
       products = collectedData(products);
@@ -376,7 +377,7 @@ async function runCollection(
       const savedPages = Array.from(generalSavedPages).sort((a, b) => a - b);
       const pageStart = Number(pageRange?.pageStart) || Number(config.pageStart) || 1;
       const pageEnd = Number(pageRange?.pageEnd) || Number(config.pageEnd) || savedPages.at(-1) || pageStart;
-      const reverse = config.mall === "cheonyu" && config.pageOrder === "reverse";
+      const reverse = config.mall === "cheonyu" && config.collectionKind !== "changes" && config.pageOrder === "reverse";
       let savedThroughPage = null;
       for (let candidate = reverse ? pageEnd : pageStart;
         reverse ? candidate >= pageStart : candidate <= pageEnd;
@@ -415,6 +416,7 @@ async function runCollection(
         pageRange,
         savedCheckpoint,
         ...result,
+        ...cumulativeCounts,
       });
       return result;
     };
@@ -427,6 +429,9 @@ async function runCollection(
   const listCheckpointWriter = createListCheckpointWriter({ config, files, onProgress });
   const adapterResult = await adapter.run(config, {
     browserType,
+    workerConfigs,
+    onWorkerLoginTimeout,
+    popularSurplusSnapshot,
     deferDetailSuccess: Boolean(openAi?.apiKey),
     onProgress,
     onCycleArchive,
@@ -485,6 +490,7 @@ async function runCollection(
   
 
   const isDetailCollection = config.collectionMode === "detail";
+  const includeDetailOptionStock = config.collectionKind === "newProducts";
   const shouldTranslate = isDetailCollection && (result.detailItems || []).length > 0 &&
     (!config.collectionKind || Boolean(openAi?.apiKey));
   const translatedResultPath = shouldTranslate
@@ -504,7 +510,7 @@ async function runCollection(
       lowStockThreshold: Number(config.lowStockThreshold) || 10,
     });
     const collectedArchive = await updateProductArchive(collectedProducts, {
-      source: "detail", conversion: await getRunConversionSnapshot(),
+      source: "detail", includeDetailOptionStock, conversion: await getRunConversionSnapshot(),
     });
     writeJson(files.resultJson, collectedArchive.currentProducts);
     writeJson(files.detailResultJson, collectedArchive.currentProducts);
@@ -586,7 +592,7 @@ async function runCollection(
     backendProducts,
     {
       source: config.inventoryOnly ? stockArchiveSource : config.collectionMode,
-      includeDetailOptionStock: config.collectionKind === "newProducts",
+      includeDetailOptionStock,
       conversion,
       missingProductScan: completedFullCatalogScan
         ? { ...completedFullCatalogScan, candidateProductIds: missingProductCandidates, startedAt: catalogScanStartedAt }
@@ -697,6 +703,17 @@ async function runCollection(
   if (restockCheckpoint) {
     const cursor = await require("./utils/restock-collection-state").commitRestockCursor(restockCheckpoint);
     rawPayload.summary.restockCursor = cursor;
+  }
+  if (adapterResult.surplusExcluded) {
+    // Use the same normalized totals saved in this run, without pulling in archived stock.
+    const stocks = new Map(backendProducts.filter(product => product.saleStatus === "ON_SALE" && product.inventoryObserved)
+      .map(product => [product.id, product.stockQuantity]));
+    await require("./utils/popular-surplus").commitPopularSurplus({
+      checkedAt: catalogScanStartedAt,
+      observations: adapterResult.products.map(product => ({ productId: String(product.productId),
+        rank: product.popularityRank, stockQuantity: stocks.get(String(product.productId)) ?? null })),
+      excluded: adapterResult.surplusExcluded,
+    });
   }
 
   return {

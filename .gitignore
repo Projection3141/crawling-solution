@@ -18,8 +18,11 @@ tests/*
 !tests/detail-checkpoints.test.js
 !tests/ui-run-settings.test.js
 !tests/connection-test.test.js
+!tests/browser-test.test.js
+!tests/browser-test-proxy.test.js
 !tests/connection-test-browser.test.js
 !tests/collection-failure.test.js
+!tests/collection-retry.test.js
 !tests/list-checkpoints.test.js
 !tests/proxy-tunnel-probe.test.js
 !tests/proxy-rotation-selection.test.js
@@ -37,4 +40,9 @@ tests/*
 !tests/sticky-session-monitor.test.js
 !tests/new-product-options.test.js
 !tests/new-product-options-workflow.test.js
+!tests/cheonyu-popup-recovery.test.js
+!tests/cheonyu-option-barcode-archive.test.js
+!tests/new-product-selection.test.js
+!tests/product-id-search.test.js
+!tests/cheonyu-option-classification.test.js
 docs/

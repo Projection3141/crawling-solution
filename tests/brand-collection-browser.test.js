@@ -12,15 +12,34 @@ const { load } = require('cheerio');
 const origin = 'https://www.cheonyu.com';
 const listing = `<a href='/member/logout.html'>로그아웃</a><div class='brand-list-view'>${['가필드', '건담', '그린', '거절'].map((name, i) => `<a href='/brand/brandView.html?s3=${i + 1}'><span>${name}</span></a>`).join('')}</div>`;
 
+test('브랜드는 프록시 누락·삭제·손상 시 브라우저를 실행하지 않는다', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'brand-proxy-required-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  let launches = 0;
+  const collector = createBrandCollector({ directory: root,
+    getProxy: id => { if (id === 'deleted') throw new Error('선택한 프록시를 찾을 수 없습니다.'); return {}; },
+    browserType: { launch: async () => { launches++; throw new Error('must not launch'); } } });
+  for (const proxyProfileId of ['', 'deleted', 'broken']) {
+    await assert.rejects(collector.refresh({ accountId: 'fixture', accountPw: 'fixture', proxyProfileId }), /프록시/);
+  }
+  assert.equal(launches, 0);
+  assert.equal(collector.snapshot().used, 0);
+});
+
 test('실제 브라우저: 브랜드 함수 → iframe 다운로드 → 파일 저장, 오류 시 중단 및 이력 보존', async t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'brand-browser-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-  const requests = []; let logins = 0; let release; let held = false;
+  const requests = []; const launches = []; let logins = 0; let release; let held = false;
   let denial = { body: '<script>alert("하루 10회 제한");</script>' };
   let popupLimited = false;
-  const collector = createBrandCollector({ directory: root,
-    login: async (page, _config, _signal, options) => {
+  const collector = createBrandCollector({ directory: root, getProxy: id => { assert.equal(id, 'proxy'); return { server: 'http://127.0.0.1:1' }; },
+    browserType: { launch(options) {
+      launches.push(options);
+      return chromium.launch({ ...options, headless: true });
+    } },
+    login: async (page, config, _signal, options) => {
       logins++; assert.equal(options.verificationTarget, 'brands');
+      assert.equal(config.blockImages, true);
       if (held) await new Promise(resolve => { release = resolve; });
       await page.route(`${origin}/**`, async route => {
         const url = new URL(route.request().url());
@@ -46,14 +65,16 @@ test('실제 브라우저: 브랜드 함수 → iframe 다운로드 → 파일 �
     },
   });
   t.after(() => collector.close());
-  const account = { accountId: 'fixture', accountPw: 'fixture', showBrowser: false };
+  const account = { accountId: 'fixture', accountPw: 'fixture', proxyProfileId: 'proxy' };
   const list = await collector.refresh(account); assert.equal(list.brands.length, 4);
+  assert.deepEqual(launches[0], { headless: false, args: ['--blink-settings=imagesEnabled=false'] });
   assert.equal(list.used, 0);
   const result = await collector.collect({ ...account, brandIds: ['1', '1', '2'], variant: 'all' });
   assert.equal(result.results.length, 2, JSON.stringify(result.results)); assert.equal(result.state.used, 2);
   for (const item of result.results) { assert.equal(item.success, true, item.error); assert.ok(fs.statSync(item.filePath).size > 0); }
   assert.ok(requests.every(query => query.endsWith('inPonline=')));
-  const free = await collector.collect({ ...account, brandIds: ['1'], variant: 'free' });
+  const free = await collector.collect({ ...account, showBrowser: false, brandIds: ['1'], variant: 'free' });
+  assert.equal(launches.at(-1).headless, true);
   assert.equal(free.results[0].success, true); assert.ok(requests.at(-1).endsWith('inPonline=1'));
   assert.notEqual(free.results[0].filePath, result.results[0].filePath);
   const failed = await collector.collect({ ...account, brandIds: ['4', '3'], variant: 'all' });
@@ -96,7 +117,7 @@ test('브랜드 화면: 마지막 드롭다운만 펼치고 이름 선택, 복�
   const page = await browser.newPage({ viewport: { width: 1100, height: 1000 } });
   const $ = load(fs.readFileSync(path.join(__dirname, '../public/index.html'), 'utf8'));
   const section = $('section[aria-label="브랜드 수집"]').toString();
-  await page.setContent(`<select id='connectionTestProxy'><option value=''>직접</option></select><select id='connectionTestBrowserMode'><option value='hide'>숨김</option></select>${section}`);
+  await page.setContent(`<select id='connectionTestProxy'><option value=''>선택</option><option value='proxy'>검증 프록시</option></select><select id='connectionTestBrowserMode'><option value='hide'>숨김</option></select>${section}`);
   await page.addScriptTag({ path: path.join(__dirname, '../public/brand-collection-view.js') });
   await page.evaluate(() => {
     const data = { brands: [{ id: '1', name: '가필드' }, { id: '2', name: '건담', lastCollectedAt: '2026-11-01T10:00:00Z' }], recent: [], used: 0, remaining: 10, limit: 10 };
@@ -115,6 +136,7 @@ test('브랜드 화면: 마지막 드롭다운만 펼치고 이름 선택, 복�
     window.createBrandCollectionView({ document, getApi: () => api, getAccounts: () => [{ id: 'account', name: '천유 테스트', loginId: 'fixture', password: 'fixture' }] }).bindEvents();
   });
   await page.locator('#brandAccount').selectOption('account');
+  await page.locator('#connectionTestProxy').selectOption('proxy');
   assert.match(await page.locator('#brandResults h4').innerText(), /거절 · 천유 다운로드 제한/);
   await page.locator('#brandListAll').click();
   await page.locator('#brandList').getByRole('button', { name: '가필드', exact: true }).click();

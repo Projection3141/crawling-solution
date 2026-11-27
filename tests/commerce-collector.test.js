@@ -11,7 +11,8 @@ const { createCommerceCollector } = require('../electron/commerce-collector');
 const origin = 'https://www.cheonyu.com';
 const list = '/commersAPI/cyproduct.html';
 const login = '/commersAPI/login.html';
-const credentials = { accountId: 'commerce_fixture', password: 'test-secret', count: 3 };
+const credentials = { accountId: 'commerce_fixture', password: 'test-secret', count: 3, proxyProfileId: 'proxy-fixture' };
+const proxyProfile = { server: 'http://proxy.fixture.invalid:823', username: 'proxy-user', password: 'proxy-secret' };
 
 function productList(number, ids, next) {
   const columns = ['col-w-1', 'col-w-2', 'col-w-3', 'col-option', 'col-stock', 'col-price', 'col-discount', 'col-store-price'];
@@ -29,12 +30,16 @@ test('커머스 전용 로그인, 페이지 이동·중복 제거·요청 개수
   let failSecondPage = false;
   const visited = [];
   const progress = [];
+  const contexts = [];
   const browserType = { async launch(options) {
-    const browser = await chromium.launch(options);
+    assert.equal(options.headless, false);
+    const browser = await chromium.launch({ ...options, headless: true });
     return {
       close: () => browser.close(),
       async newContext(opts) {
+        contexts.push(opts);
         const context = await browser.newContext(opts);
+        await context.setOffline(true);
         let authorized = false;
         await context.route('**/*', async route => {
           const url = new URL(route.request().url());
@@ -57,15 +62,19 @@ test('커머스 전용 로그인, 페이지 이동·중복 제거·요청 개수
       },
     };
   } };
-  const collector = createCommerceCollector({ directory: () => directory, browserType, onProgress: value => progress.push(value) });
+  const collector = createCommerceCollector({ directory: () => directory,
+    getProxy: id => { assert.equal(id, credentials.proxyProfileId); return proxyProfile; },
+    browserType, onProgress: value => progress.push(value) });
   const first = collector.run(credentials);
   await assert.rejects(collector.run(credentials), /진행 중/);
   const result = await first;
+  assert.deepEqual(contexts[0], { serviceWorkers: 'block', proxy: proxyProfile });
   assert.equal(result.stopReason, 'targetReached');
   assert.deepEqual(visited, [1, 2]);
   assert.equal(progress.at(-1).collected, 2);
   const text = await fs.readFile(result.filePath, 'utf8');
   assert.ok(!text.includes(credentials.accountId) && !text.includes(credentials.password));
+  assert.ok(!text.includes(proxyProfile.username) && !text.includes(proxyProfile.password));
   const data = JSON.parse(text);
   assert.deepEqual(data.products.map(item => item.productNumber), ['001', '002', '003']);
   assert.deepEqual(data.products[0], {
@@ -85,13 +94,66 @@ test('커머스 전용 로그인, 페이지 이동·중복 제거·요청 개수
   assert.deepEqual(await fs.readdir(directory), files);
 });
 
+test('커머스는 미선택·삭제·손상된 프록시에서 브라우저를 열지 않는다', async () => {
+  let launches = 0;
+  const browserType = { launch: async () => { launches++; throw new Error('must not launch'); } };
+  for (const { id, profile, resolveError } of [
+    { id: '' },
+    { id: 'deleted', profile: null },
+    { id: 'missing-server', profile: {} },
+    { id: 'bad-server', profile: { server: 'file:///private.txt' } },
+    { id: 'incomplete-auth', profile: { server: proxyProfile.server, username: 'user' } },
+    { id: 'deleted-by-store', resolveError: true },
+  ]) {
+    const collector = createCommerceCollector({ directory: () => 'unused', browserType,
+      getProxy: () => { if (resolveError) throw new Error('선택한 프록시가 삭제되었습니다.'); return profile; } });
+    await assert.rejects(collector.run({ ...credentials, proxyProfileId: id }));
+  }
+  assert.equal(launches, 0);
+});
+
+test('커머스 프록시 Context 생성 실패는 직접 연결로 대체하지 않으며 공급자 세션을 고정한다', async () => {
+  for (const profile of [
+    { server: 'http://gw.dataimpulse.com:823', username: 'fixture__cr.kr', password: 'proxy-secret' },
+    { server: 'http://gate.decodo.com:7000', username: 'fixture', password: 'proxy-secret' },
+    { server: 'http://gw.dataimpulse.com:823', username: 'fixture__cr.kr', password: 'proxy-secret', provider: 'other' },
+    proxyProfile,
+  ]) {
+    const calls = [];
+    let launches = 0, closes = 0;
+    const collector = createCommerceCollector({ directory: () => 'unused', getProxy: () => profile,
+      browserType: { launch: async () => {
+        launches++;
+        return { newContext: async options => { calls.push(options); throw new Error('fixture proxy failed'); },
+          close: async () => { closes++; } };
+      } } });
+    await assert.rejects(collector.run(credentials), /fixture proxy failed/);
+    assert.equal(launches, 1);
+    assert.equal(closes, 1);
+    assert.equal(calls.length, 1);
+    const selected = calls[0].proxy;
+    assert.ok(selected);
+    assert.equal(selected.password, profile.password);
+    if (profile.provider === 'other') {
+      assert.deepEqual(selected, { server: profile.server, username: profile.username, password: profile.password });
+    } else if (profile.server.includes('dataimpulse')) {
+      const port = Number(new URL(selected.server).port);
+      assert.ok(port >= 10000 && port <= 20000);
+      assert.equal(selected.username, 'fixture__cr.kr;sessttl.60');
+    } else if (profile.server.includes('decodo')) {
+      assert.match(selected.username, /^user-fixture-session-[a-f0-9]+-sessionduration-60$/);
+    } else assert.deepEqual(selected, profile);
+  }
+});
+
 test('테스트 화면에서 입력한 커머스 계정과 개수를 전송하고 저장 결과를 표시한다', async t => {
   const browser = await chromium.launch();
   t.after(() => browser.close());
   const page = await browser.newPage();
   const publicDir = path.join(__dirname, '../public');
   const $ = load(await fs.readFile(path.join(publicDir, 'index.html'), 'utf8'));
-  await page.setContent($('section[aria-label="상품 정보 수집(커머스)"]').toString());
+  await page.setContent('<select id="connectionTestProxy"><option value="">프록시 미선택</option>' +
+    '<option value="proxy-fixture">프록시</option></select>' + $('section[aria-label="상품 정보 수집(커머스)"]').toString());
   let submitted;
   await page.exposeFunction('collectFixture', input => {
     submitted = input;
@@ -102,6 +164,10 @@ test('테스트 화면에서 입력한 커머스 계정과 개수를 전송하�
   await page.getByLabel('커머스 ID').fill(credentials.accountId);
   await page.getByLabel('커머스 비밀번호').fill(credentials.password);
   await page.getByLabel('수집할 상품 개수').fill('7');
+  await page.getByRole('button', { name: '수집', exact: true }).click();
+  assert.equal(submitted, undefined);
+  assert.match(await page.getByRole('status').innerText(), /프록시를 먼저 선택/);
+  await page.locator('#connectionTestProxy').selectOption(credentials.proxyProfileId);
   await page.getByRole('button', { name: '수집', exact: true }).click();
   await page.waitForFunction(() => document.getElementById('commerceStatus').textContent.includes('fixture.json'));
   assert.deepEqual(submitted, { ...credentials, count: 7 });

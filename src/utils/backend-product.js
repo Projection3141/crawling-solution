@@ -2,6 +2,7 @@
 // 목적: 수집한 상품·옵션·재고·상세·번역 결과를 서버 전송용 공통 상품 객체로 조합한다.
 
 const { createProduct, getProductSourceMall, normalizeProductCategory, normalizeCategoryId, normalizeProductSpecial, applyProductSkus } = require("./product-schema");
+const { MATCHED_DEFAULT_OPTION_STOCK } = require("../malls/cheonyu/option-classification");
 const { getCcdomeSpecLabelJa } = require("../malls/ccdome/spec-labels");
 const { normalizeWhitespace: normalizeText } = require("./common");
 
@@ -684,6 +685,19 @@ if (!isDetail) {
     const hasOption = inventoryRows.some(
       (item) => item?.hasOption === true,
     );
+    // 빈 옵션 배열만으로 과거 옵션을 지우지 않는다. 정상 상세에서 단일 상품임을
+    // 명확히 관측했고, 이번 재고에 옵션이라는 반대 증거가 없을 때만 전달한다.
+    const singleDetailObserved = isDetail && sourceMall === "cheonyu" &&
+      detailItem.detailOptionKind === "single" && !normalizeText(detailItem.detailError) && !hasOption;
+    const matchedDefaultStockRow = singleDetailObserved &&
+      detailItem.detailOptionReason === MATCHED_DEFAULT_OPTION_STOCK
+      ? inventoryRows.find(row => row.hasOption === false &&
+        row.optionClassificationReason === MATCHED_DEFAULT_OPTION_STOCK &&
+        Number.isSafeInteger(row.maxStock) && row.maxStock >= 0)
+      : undefined;
+    const optionTypeObserved = singleDetailObserved && (matchedDefaultStockRow !== undefined ||
+      (["EXPLICIT_NO_OPTION", "NO_OPTION_SIGNALS"].includes(detailItem.detailOptionReason) &&
+        toPriceNumber(detailItem.consumerPrice) > 0));
     const type = hasOption ? "OPTION" : "SINGLE";
     const options = hasOption
       ? createBackendOptions(
@@ -699,7 +713,7 @@ if (!isDetail) {
         delete option.additionalPriceObserved;
       }
     }
-    const stockQuantity = getTotalStock(
+    const stockQuantity = matchedDefaultStockRow?.maxStock ?? getTotalStock(
       type,
       options,
       inventoryRows,
@@ -757,6 +771,8 @@ if (!isDetail) {
       listingObserved: !isDetail && productMap.has(productId),
       barcode: normalizeText(detailItem?.barcode) || null,
       type,
+      ...(optionTypeObserved ? { optionTypeObserved: true } : {}),
+      ...(matchedDefaultStockRow ? { matchedDefaultOptionStock: true } : {}),
       nameKo,
       nameJa,
       nameEn,

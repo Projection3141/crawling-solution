@@ -14,6 +14,7 @@ function createRepeatFixture() {
   const requests = [];
   const errors = [];
   const state = {
+    accounts: [{ id: "member", loginId: "fixture", password: "fixture" }],
     repeatPlans: new Map(), repeatTimers: new Map(), repeatLaunching: new Set(),
     defaults: { envDefaults: { mall: "cheonyu" } }, applicationState: { runs: [] },
   };
@@ -34,19 +35,20 @@ function createRepeatFixture() {
       clearTimeout(id) { timers.delete(id); },
       collectorApp: {
         async start(payload) { requests.push(payload); return { id: `next-${requests.length}` }; },
+        async startBatch(payloads) { requests.push(...payloads); return payloads.map((_, index) => ({ id: `batch-${index}` })); },
         async getState() { return { runs: [] }; },
       },
     },
     handleStateChanged: () => {}, renderRunList: () => {}, showError: (message) => errors.push(message),
   });
-  for (const name of ["getRepeatIntervalMs", "getNextRepeatRunAt", "getRunRepeatStopReason", "clearRepeatPlan", "scheduleRepeatRuns"]) {
+  for (const name of ["getRepeatIntervalMs", "getNextRepeatRunAt", "getRunRepeatStopReason", "clearRepeatPlan", "withCollectionRetryAccounts", "requireRegisteredAccountPayload", "requireCheonyuProxyPayload", "scheduleRepeatRuns"]) {
     const match = appSource.match(new RegExp(`^function ${name}\\([^]*?^\\}`, "m"));
     assert.ok(match, `${name} exists`);
     vm.runInContext(match[0], context);
   }
   function addPlan(id, overrides = {}) {
     const plan = {
-      basePayload: { mall: "cheonyu", executionOptions: { repeatScheduleType: "interval", repeatValue: 1, repeatUnit: "hour" } },
+      basePayload: { mall: "cheonyu", proxyProfileId: "fixture-proxy", localCredentialId: "member", accountId: "fixture", accountPw: "fixture", executionOptions: { repeatScheduleType: "interval", repeatValue: 1, repeatUnit: "hour" } },
       consecutiveFailureCount: 0, terminalStatusHandled: false, ...overrides,
     };
     state.repeatPlans.set(id, plan);
@@ -68,6 +70,7 @@ test("확정된 차단·프록시 실패는 최종 실패 후 자동 반복을 �
     [{ code: "ERR_PROXY_CONNECTION_FAILED" }, "proxy-connection"],
     [{ code: "DECODO_SESSION_LOST" }, "proxy-session"],
     [{ code: "CART_CLEANUP_INCOMPLETE" }, "cart-state"],
+    [{ code: "SITE_LOGIN_TIMEOUT" }, "site-login-timeout"],
     [new Error("CONNECT=502 HTTP=000 TOTAL=10s"), "proxy-connection"],
   ];
   for (const [error, kind] of cases) {
@@ -194,7 +197,8 @@ test("완료 및 일반 오류의 기존 반복 간격·순서는 유지한다",
 test("90일 반복은 타이머 한도를 넘겨도 예약일 전에 실행하지 않는다", async () => {
   const fixture = createRepeatFixture();
   const start = fixture.now();
-  fixture.addPlan("longTerm", { basePayload: { mall: "cheonyu", collectionKind: "longTerm",
+  fixture.addPlan("longTerm", { basePayload: { mall: "cheonyu", proxyProfileId: "fixture-proxy", collectionKind: "longTerm",
+    localCredentialId: "member", accountId: "fixture", accountPw: "fixture",
     executionOptions: { repeatScheduleType: "interval", repeatValue: 90, repeatUnit: "day" } } });
   fixture.state.applicationState = { runs: [{ id: "longTerm", status: "completed", startedAtMs: start }] };
   fixture.context.scheduleRepeatRuns(fixture.state.applicationState);
@@ -207,4 +211,30 @@ test("90일 반복은 타이머 한도를 넘겨도 예약일 전에 실행하�
   assert.equal(fixture.now(), start + 90 * 86400000);
   assert.equal(fixture.requests.length, 1);
   assert.equal(fixture.requests[0].collectionKind, "longTerm");
+});
+
+test("반복 대기 중 삭제된 등록 계정은 다음 실행에서 환경 계정으로 대체하지 않는다", async () => {
+  const fixture = createRepeatFixture();
+  fixture.addPlan("completed");
+  fixture.context.scheduleRepeatRuns({ runs: [{ id: "completed", status: "completed" }] });
+  fixture.state.accounts.splice(0);
+  await [...fixture.timers.values()][0]();
+  assert.equal(fixture.requests.length, 0);
+  assert.ok(fixture.errors.some(message => /등록 계정을 선택/.test(message)));
+});
+
+test("반복 시작 때 예비 계정을 다시 읽어 삭제 계정을 빼고 새 등록 계정을 포함한다", async () => {
+  for (const mode of ["single", "batch"]) {
+    const fixture = createRepeatFixture();
+    fixture.state.accounts.push({ id: "old", loginId: "old-member", password: "old-password" });
+    const plan = fixture.addPlan("completed");
+    plan.basePayload.retryAccounts = [{ localCredentialId: "old", accountId: "old-member", accountPw: "old-password" }];
+    if (mode === "batch") plan.batchPayloads = [{ ...plan.basePayload }];
+    fixture.context.scheduleRepeatRuns({ runs: [{ id: "completed", status: "completed" }] });
+    fixture.state.accounts.splice(1, 1, { id: "new", loginId: "new-member", password: "new-password" });
+    await [...fixture.timers.values()][0]();
+    assert.equal(fixture.requests.length, 1, mode);
+    assert.deepEqual(Array.from(fixture.requests[0].retryAccounts, account => account.localCredentialId), ["member", "new"], mode);
+    assert.equal(fixture.requests[0].retryAccounts[1].accountPw, "new-password", mode);
+  }
 });

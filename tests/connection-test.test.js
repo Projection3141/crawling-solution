@@ -27,7 +27,7 @@ function fixture({ code = 200, error, launchError, contextError, wait, titleWait
         async newContext(options) {
           calls.context.push(options);
           if (contextError) throw contextError;
-          return { newPage: async () => page };
+          return { route: async () => {}, on() {}, newCDPSession: async () => ({ send: async () => {} }), newPage: async () => page };
         },
         async close() { calls.close += 1; if (typeof closeWait === "function") await closeWait(calls.close); else if (closeWait) await closeWait; },
       };
@@ -75,6 +75,8 @@ test("직접 연결에는 환경 프록시·다른 프로필을 자동 적용하
   assert.equal(calls.context[0].proxy, undefined);
   assert.deepEqual(calls.getProxy, []);
   assert.equal(calls.launch[0].headless, true);
+  assert.ok(calls.launch[0].args.includes('--no-proxy-server'));
+  assert.ok(calls.launch[0].args.some(arg => arg.startsWith('--host-resolver-rules=')));
   assert.equal(result.proxyServer, "");
   assert.equal(result.browserMode, "hide");
   assert.equal(calls.launch[0].channel, undefined);
@@ -97,6 +99,16 @@ test("삭제된 프록시를 고르면 직접 연결하지 않고 실행을 거�
   const { tester, calls } = fixture();
   await assert.rejects(tester.run({ url: "https://example.com", proxyProfileId: "deleted" }), /찾을 수 없습니다/);
   assert.equal(calls.launch.length, 0);
+});
+
+test("천유와 하위 도메인은 프록시가 없으면 브라우저 실행 전에 거절한다", async () => {
+  const { tester, calls } = fixture();
+  for (const url of ['https://cheonyu.com/', 'https://www.cheonyu.com/', 'https://image1.cheonyu.com/file.jpg', 'http://IMAGE1.CHEONYU.COM.:8080/file.jpg']) {
+    await assert.rejects(tester.run({ url }), /프록시/);
+  }
+  assert.equal(calls.launch.length, 0);
+  assert.equal(calls.goto.length, 0);
+  assert.equal((await tester.run({ url: 'https://cheonyu.com.example.org/' })).success, true);
 });
 
 test("HTTP 403·429·500은 네트워크 오류와 구별하고 성공으로 표시하지 않는다", async () => {
@@ -235,12 +247,13 @@ test("외부 IP 확인은 요청한 경우에만 동일 context의 별도 탭으
       newContext: async () => {
         contextCount += 1;
         let contextPageCount = 0;
-        return { newPage: async () => {
+        return { route: async () => {}, on() {}, newCDPSession: async () => ({ send: async () => {} }), newPage: async () => {
           pageCount += 1;
           if (contextPageCount++ === 0) return {
             on() {}, url: () => "https://target.example/", goto: async () => ({ status: () => 200 }),
           };
           return {
+            on() {},
             goto: async (url, options) => { probeCount += 1; assert.match(url, /api\.ipify\.org/); assert.equal(options.timeout, 10000); return { status: () => 200 }; },
             locator: () => ({ innerText: async () => badResponse ? "not json" : '{"ip":"203.0.113.21"}' }),
             close: async () => { probeCloseCount += 1; },
