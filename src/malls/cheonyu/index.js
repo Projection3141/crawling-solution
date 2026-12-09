@@ -2,9 +2,9 @@
 // 목적: 천유의 상품·재고·상세정보 수집 흐름과 브라우저 세션 및 진행 상태를 관리한다.
 
 const { performance } = require("node:perf_hooks");
-const { chromium } = require("playwright");
+const { chromium } = require("rebrowser-playwright");
 const { requireProxy } = require("../../utils/required-proxy");
-const { createCollectionProxy, monitorCollectionSession } = require("../../utils/collection-proxy");
+const { createCollectionProxy, monitorCollectionSession, ensureDataImpulseTaskProxy, isDataImpulseTaskProxy } = require("../../utils/collection-proxy");
 const {
   classifyCollectionFailure,
   isRecoverableStickySessionError,
@@ -25,7 +25,8 @@ const {
   getMemoryMb,
   throwIfAborted,
 } = require("../../utils/common");
-const { installHttpBlockGuard, replacePage, sleepWithSignal } = require("../../utils/site-safety");
+const { isRetryableSiteError, replacePage, sleepWithSignal } = require("../../utils/site-safety");
+const { installCheonyuHttpBlockGuard } = require("./request-limiter");
 const { createNetworkUsageTracker } = require("../../utils/network-usage");
 const { recordDiagnostic, registerDiagnosticContext, describeDiagnosticPage } = require("../../utils/collection-diagnostics");
 const { buildProductSummaries } = require("../../utils/inventory");
@@ -37,6 +38,7 @@ const { clearCartAll, readCartHtml, parseCartHtml, reconcileCollectionCart } = r
 const {
   createCheonyuPopupInventoryItems,
   mergeCheonyuDetailInventoryItems,
+  mergeCheonyuOptionBarcodes,
   probeCheonyuCartStock,
 } = require("./cart-stock");
 const { collectCheonyuDetails } = require("./detail");
@@ -375,11 +377,16 @@ async function runCheonyu(
   } = {},
 ) {
   requireProxy(config.proxy, "천유 수집");
+  config = { ...config, proxy: ensureDataImpulseTaskProxy(config.proxy, config.proxyProvider) };
+  const fixedProxy = isDataImpulseTaskProxy(config.proxy);
   if (Array.isArray(config.proxyRotation)) {
     for (const item of config.proxyRotation) requireProxy(item?.proxy, "천유 순환 프록시");
   }
   const startedAt = performance.now();
+  const detailCollection = config.collectionMode === "detail";
   const stickyCollection = ["shortTerm", "inventory"].includes(config.collectionKind);
+  const monitorSticky = stickyCollection && !fixedProxy;
+  const recoverCartCheckpoint = stickyCollection || (fixedProxy && config.clearCartBefore);
   if (config.collectionKind === "shortTerm") {
     const archive = await readProductArchive();
     const knownOptionBarcodes = new Set();
@@ -401,7 +408,7 @@ async function runCheonyu(
   const taskSignal = signal
     ? AbortSignal.any([signal, blockController.signal])
     : blockController.signal;
-  let runSignal = stickyCollection ? AbortSignal.any([taskSignal, sessionController.signal]) : taskSignal;
+  let runSignal = monitorSticky ? AbortSignal.any([taskSignal, sessionController.signal]) : taskSignal;
   const handleStickySessionFailure = (error, failedContext, controller) => {
     if (controller !== sessionController) return;
     if (isRecoverableStickySessionError(error)) {
@@ -423,6 +430,11 @@ async function runCheonyu(
   const maintenanceHistory = [];
   let page = null;
   let initialLoginResult = null;
+  const isRecoverableConnectionError = error => {
+    if (error?.code === "CHEONYU_LOGIN_REQUIRED" && initialLoginResult) return true;
+    return !isTerminalStickyConnectionError(error) && (isRecoverableStickySessionError(error) ||
+      isRetryableSiteError(error, { signal: taskSignal, retryUnknownErrors: false }));
+  };
   const verifyLoginWhilePreparingCart = config.collectionMode === "general" && Boolean(config.clearCartBefore);
   const networkUsageTracker = createNetworkUsageTracker({
     label: "천유 수집",
@@ -441,7 +453,7 @@ async function runCheonyu(
     throwIfAborted(taskSignal);
     recordDiagnostic("sticky-tunnel-recovery-verified", evidence);
   };
-  const proxyRotation = Array.isArray(config.proxyRotation)
+  const proxyRotation = !fixedProxy && Array.isArray(config.proxyRotation)
     ? config.proxyRotation.filter((item) => item?.proxy)
     : [];
   let currentProxyRotationIndex = 0;
@@ -571,10 +583,11 @@ async function runCheonyu(
     pageNo,
     rotationIndex,
     forceRestart = false,
+    reconnect = false,
     initialLogin = false,
     renewalBudget = { remaining: 3 },
   }) => {
-    if (proxyRotation.length < 1 && !forceRestart) return currentPage;
+    if (fixedProxy ? !reconnect : proxyRotation.length < 1 && !forceRestart) return currentPage;
 
     const rotationPool = proxyRotation.length > 0
       ? proxyRotation
@@ -584,7 +597,7 @@ async function runCheonyu(
     const nextIndex = forceRestart
       ? (currentProxyRotationIndex + 1) % rotationPool.length
       : normalizedRotationIndex % rotationPool.length;
-    let nextProxy = stickyCollection
+    let nextProxy = monitorSticky
       ? { ...initialProxyUsage, proxy: createCollectionProxy(config.proxy, true, config.proxyProvider) }
       : rotationPool[nextIndex];
     const nextProxyName = nextProxy.proxyProfileName || "직접 연결";
@@ -603,7 +616,9 @@ async function runCheonyu(
     });
     onProgress({
       stage: "proxy-rotation",
-      message: stickyCollection
+      message: fixedProxy
+        ? `${nextProxyName}의 같은 포트로 다시 연결합니다. 같은 계정으로 이어서 수집합니다.`
+        : stickyCollection
         ? `${nextProxyName}에서 새 스티키 세션을 준비합니다. 같은 계정으로 이어서 수집합니다.`
         : `${pageNo}페이지부터 현재 사용 프록시의 다음 순번 · ` +
           `${nextProxyName}으로 변경 후 브라우저 세션을 재실행합니다.`,
@@ -624,26 +639,26 @@ async function runCheonyu(
 
     stickySession?.stop();
     for (let preparationAttempt = 1; ; preparationAttempt++) {
-      if (stickyCollection) renewalBudget.remaining -= 1;
+      if (recoverCartCheckpoint || reconnect) renewalBudget.remaining -= 1;
       const preparationController = new AbortController();
-      const preparationSignal = stickyCollection
-        ? AbortSignal.any([taskSignal, preparationController.signal]) : runSignal;
+      const preparationSignal = monitorSticky
+        ? AbortSignal.any([taskSignal, preparationController.signal]) : taskSignal;
       let candidateSession = null;
       let promoted = false;
-      if (preparationAttempt > 1) {
+      if (monitorSticky && preparationAttempt > 1) {
         nextProxy = { ...initialProxyUsage, proxy: createCollectionProxy(config.proxy, true, config.proxyProvider) };
       }
       try {
         nextContext = await browser.newContext({
           viewport: config.viewport,
           userAgent: config.userAgent,
-          ...(nextProxy.proxy ? { proxy: nextProxy.proxy } : {}),
+          proxy: nextProxy.proxy,
         });
         registerDiagnosticContext(nextContext, {
           proxyProfileId: nextProxy.proxyProfileId, proxyProfileName: nextProxyName, server: nextProxy.proxy?.server,
         });
         await networkUsageTracker.trackContext(nextContext, nextProxy);
-        nextBlockGuard = installHttpBlockGuard(nextContext, {
+        nextBlockGuard = installCheonyuHttpBlockGuard(nextContext, {
           hostname: new URL(config.baseUrl).hostname,
           label: "천유",
           statusCodes: [403, 407, 429],
@@ -665,14 +680,14 @@ async function runCheonyu(
           nextNetworkPolicy?.configurePage?.(nextPage),
         ]);
         installDialogAutoAccept(nextPage);
-        if (stickyCollection) {
+        if (monitorSticky) {
           const candidateContext = nextContext;
           candidateSession = await monitorCollectionSession(nextContext, error => {
             if (promoted) return handleStickySessionFailure(error, candidateContext, preparationController);
             preparationController.abort(error);
             // Stop pending login navigation without closing the whole collection browser.
             void candidateContext.close().catch(() => null);
-          }, config.proxyProvider);
+          }, config.proxyProvider, { allowIpChanges: true });
         }
         const loginResult = await loginCheonyu(
           nextPage,
@@ -682,13 +697,13 @@ async function runCheonyu(
             verificationTarget: initialLogin && verifyLoginWhilePreparingCart ? "cart" : "list",
           },
         );
-        if (stickyCollection) {
-          await candidateSession.check();
-          if (!initialLogin) {
+        if (recoverCartCheckpoint) {
+          await candidateSession?.check();
+          if (!initialLogin && (stickyCollection || submittedProductIds.size > 0)) {
             await reconcileCollectionCart(nextPage, nextContext, config, submittedProductIds, {
-              signal: preparationSignal, checkSession: candidateSession.check,
+              signal: preparationSignal, checkSession: candidateSession?.check,
             });
-            await candidateSession.check();
+            await candidateSession?.check();
           }
           throwIfAborted(preparationSignal);
           stickySession = candidateSession;
@@ -711,10 +726,11 @@ async function runCheonyu(
         await Promise.resolve(nextBlockGuard?.dispose?.()).catch(() => null);
         await nextContext?.close().catch(() => null);
         throwIfAborted(taskSignal);
-        if (!stickyCollection || !isRecoverableStickySessionError(failure) || renewalBudget.remaining <= 0) throw failure;
+        if ((!recoverCartCheckpoint && !reconnect) || !isRecoverableConnectionError(failure) || renewalBudget.remaining <= 0) throw failure;
         await verifyTunnelRecovery(failure, nextProxy.proxy);
+        const action = fixedProxy ? "같은 프록시 포트로 다시" : "새 스티키 세션으로 다시";
         onProgress({ stage: "proxy-session", currentPage: pageNo,
-          message: `새 스티키 세션 확인 실패 · 다른 세션으로 다시 로그인합니다 (${4 - renewalBudget.remaining}/3). ${pageNo}페이지부터 이어갑니다.` });
+          message: `연결 실패 · ${action} 로그인합니다 (${4 - renewalBudget.remaining}/3). ${pageNo}페이지부터 이어갑니다.` });
         recordDiagnostic("sticky-renewal-retry", { pageNo, preparationAttempt, reason: stickyFailureReason(failure) });
         await sleepWithSignal(preparationAttempt === 1 ? 5000 : 15000, taskSignal);
         nextContext = null;
@@ -755,7 +771,7 @@ async function runCheonyu(
 
     // Popup recovery is safe within the existing context, even after cart writes.
     // Never turn this recovery into a new login/proxy session for sticky runs.
-    if (stickyCollection && mode === "popup-overload-next-proxy") mode = "popup-overload";
+    if ((fixedProxy || stickyCollection) && mode === "popup-overload-next-proxy") mode = "popup-overload";
 
     if (mode === "replace-tab" || mode === "popup-overload") {
       await stickySession?.check();
@@ -799,7 +815,7 @@ async function runCheonyu(
     }
 
     if (mode === "next-proxy" || mode === "popup-overload-next-proxy") {
-      if (stickyCollection) throw error;
+      if (fixedProxy || stickyCollection) throw error;
       const isPopupOverloadRecovery = mode === "popup-overload-next-proxy";
       if (proxyRotation.length < 1) {
         if (isPopupOverloadRecovery) {
@@ -870,14 +886,14 @@ async function runCheonyu(
     context = await browser.newContext({
       viewport: config.viewport,
       userAgent: config.userAgent,
-      ...(config.proxy ? { proxy: config.proxy } : {}),
+      proxy: config.proxy,
     });
     registerDiagnosticContext(context, {
       proxyProfileId: config.proxyProfileId, proxyProfileName: config.proxyProfileName, server: config.proxy?.server,
     });
     await networkUsageTracker.trackContext(context, initialProxyUsage);
 
-    blockGuard = installHttpBlockGuard(context, {
+    blockGuard = installCheonyuHttpBlockGuard(context, {
       hostname: new URL(config.baseUrl).hostname,
       label: "천유",
       statusCodes: [403, 407, 429],
@@ -907,11 +923,12 @@ async function runCheonyu(
       message: "천유닷컴에 로그인하고 있습니다.",
     });
     try {
-      if (stickyCollection) {
+      if (monitorSticky) {
         const initialContext = context;
         const initialController = sessionController;
         stickySession = await monitorCollectionSession(context,
-          error => handleStickySessionFailure(error, initialContext, initialController), config.proxyProvider);
+          error => handleStickySessionFailure(error, initialContext, initialController),
+          config.proxyProvider, { allowIpChanges: true });
       }
       initialLoginResult = await loginCheonyu(page, config, runSignal, {
         verificationTarget: verifyLoginWhilePreparingCart ? "cart" : "list",
@@ -920,15 +937,16 @@ async function runCheonyu(
     } catch (error) {
       throwIfAborted(taskSignal);
       const failure = selectStickyFailure(error, sessionController.signal.reason);
-      if (!stickyCollection || !isRecoverableStickySessionError(failure)) throw failure;
+      if ((!stickyCollection && !fixedProxy) || !isRecoverableConnectionError(failure)) throw failure;
       await verifyTunnelRecovery(failure, activeStickyProxy);
       // The first login has not changed the cart. Prepare a replacement session
       // before the ordinary initial cart cleanup, which can have its own items.
       const pageNo = config.pageOrder === "reverse" && config.pageEnd > 0 ? config.pageEnd : config.pageStart;
+      const connection = fixedProxy ? "같은 프록시 포트" : "새 스티키 세션";
       onProgress({ stage: "proxy-session", currentPage: pageNo,
-        message: "첫 연결이 끊겨 새 스티키 세션으로 로그인한 뒤 수집을 시작합니다." });
+        message: `첫 연결이 끊겨 ${connection}로 다시 로그인한 뒤 수집을 시작합니다.` });
       recordDiagnostic("sticky-initial-login-resume", { pageNo, reason: stickyFailureReason(failure) });
-      page = await rotateCheonyuProxyPage({ currentPage: page, pageNo, forceRestart: true, initialLogin: true });
+      page = await rotateCheonyuProxyPage({ currentPage: page, pageNo, forceRestart: true, reconnect: fixedProxy, initialLogin: true });
     }
 
     let clearBeforeResult = null;
@@ -939,6 +957,7 @@ async function runCheonyu(
         message: "기존 장바구니를 정리하고 있습니다.",
       });
       clearBeforeResult = await clearCartAll(page, context, config, {
+        signal: runSignal,
         cachedCartHtml:
           initialLoginResult?.verificationTarget === "cart"
             ? initialLoginResult.html
@@ -975,7 +994,7 @@ async function runCheonyu(
 
     while (true) {
       loop += 1;
-      const checkpoint = stickyCollection ? {
+      const checkpoint = recoverCartCheckpoint ? {
         allProducts: new Map(allProductsMap), excludedProducts: new Map(allExcludedProductsMap),
         seenProductIds: new Set(seenProductIds), allTargetsLength: allTargets.length,
         allPopupOptionRows, allPageResultsLength: allPageResults.length,
@@ -997,18 +1016,20 @@ async function runCheonyu(
               // The candidate session validates the cart again before resuming. A dead
               // old session cannot be required to pass another IP check to replace it.
               const remainingCart = checkpointSessionError ? []
-                : parseCartHtml(await readCartHtml(page, config), config, { requireTable: true });
+                : parseCartHtml(await readCartHtml(page, config, { signal: runSignal }), config, { requireTable: true });
               if (remainingCart.length) {
                 const error = new Error("장바구니에 상품이 남아 있어 새 로그인 세션으로 전환하지 않았습니다. 저장 결과와 장바구니 상태를 확인하세요.");
                 error.code = "CART_CLEANUP_INCOMPLETE";
                 throw error;
               }
-              onProgress({ stage: "proxy-session", message: "저장과 장바구니 정리를 마쳐 60분 스티키 로그인 세션을 갱신합니다." });
+              if (!checkpointSessionError) {
+                onProgress({ stage: "proxy-session", message: "저장과 장바구니 정리를 마쳐 스티키 로그인 세션을 갱신합니다." });
+              }
               try {
                 preparationFailed = false;
                 page = await rotateCheonyuProxyPage({ currentPage: page,
                   pageNo: collectionFinished ? lastCommittedPage : nextCyclePageStart,
-                  rotationIndex: loop, forceRestart: true, renewalBudget });
+                  rotationIndex: loop, forceRestart: true, reconnect: fixedProxy, renewalBudget });
               } catch (error) { preparationFailed = true; throw error; }
             }
             // Include the handover window after login/context disposal in validation.
@@ -1017,7 +1038,7 @@ async function runCheonyu(
           } catch (error) {
             throwIfAborted(taskSignal);
             if (renewalBudget.remaining <= 0) preparationFailed = true;
-            if (!atStickyCheckpoint || !isRecoverableStickySessionError(error) || renewalBudget.remaining <= 0) throw error;
+            if (!atStickyCheckpoint || !isRecoverableConnectionError(error) || renewalBudget.remaining <= 0) throw error;
             try {
               await verifyTunnelRecovery(error, activeStickyProxy);
             } catch (verificationError) {
@@ -1059,7 +1080,7 @@ async function runCheonyu(
           page,
           {
             ...config,
-            ...(stickyCollection ? { onCartSubmission: productIds => {
+            ...(recoverCartCheckpoint ? { onCartSubmission: productIds => {
               for (const id of productIds) submittedProductIds.add(String(id));
             } } : {}),
           },
@@ -1305,7 +1326,7 @@ async function runCheonyu(
         );
 
         cartHtml = cycleCartResult.cartHtml || cartHtml;
-        const cycleInventoryItems = config.collectionMode === "detail" || stickyCollection
+        let cycleInventoryItems = detailCollection || stickyCollection
           ? mergeCheonyuDetailInventoryItems(
               cyclePopupInventoryItems,
               cycleCartResult.inventoryItems,
@@ -1314,11 +1335,12 @@ async function runCheonyu(
               ...cyclePopupInventoryItems,
               ...(cycleCartResult.inventoryItems || []),
             ];
+        if (detailCollection) cycleInventoryItems = mergeCheonyuOptionBarcodes(cycleInventoryItems);
         const cycleCoverage = mergeCheonyuCycleCoverages([
           { coverage: popupCoverage },
           cycleCartResult,
         ]);
-        if (config.collectionMode === "detail" || stickyCollection) {
+        if (detailCollection || stickyCollection) {
           // 상세 옵션은 팝업과 장바구니 양쪽에 있으므로 중복 집계하지 않는다.
           cycleCoverage.expectedProductCount = cycleCoverage.expectedProductIds.length;
           cycleCoverage.actualProductCount = cycleCoverage.actualProductIds.length;
@@ -1328,6 +1350,8 @@ async function runCheonyu(
               cycleCartSubmittedProductIdSet.has(String(row.productId))),
           ).length;
           cycleCoverage.actualRowCount = cycleInventoryItems.length;
+        }
+        if (stickyCollection) {
           const missingBarcodeRows = cycleInventoryItems.filter((row) =>
             row.hasOption === true && !String(row.barcode || "").trim() &&
             !config.knownOptionBarcodes?.has(`${row.productId}:${row.optionId}`),
@@ -1398,14 +1422,15 @@ async function runCheonyu(
             elapsedMs: performance.now() - startedAt,
           });
           clearAfterResult = await clearCartAll(page, context, config, {
+            signal: runSignal,
             cachedCartHtml: cycleCartResult.cartHtml || null,
           });
           if (stickyCollection) {
             await reconcileCollectionCart(page, context, config, submittedProductIds, {
-              signal: runSignal, checkSession: stickySession.check,
+              signal: runSignal, checkSession: stickySession?.check,
             });
-            submittedProductIds.clear();
           }
+          submittedProductIds.clear();
           cycleClearResults.push({
             cycleNo,
             result: clearAfterResult,
@@ -1413,7 +1438,7 @@ async function runCheonyu(
           });
         }
         throwIfAborted(runSignal);
-        atStickyCheckpoint = stickyCollection;
+        atStickyCheckpoint = recoverCartCheckpoint;
         consecutiveSessionRecoveries = 0;
         logCheonyuSuccess(
           `[RUN] 천유 ${cycleNo}차 혼합 재고 수집·아카이브 완료 ` +
@@ -1510,7 +1535,7 @@ async function runCheonyu(
         // session recovery, even if an IP change happened at the same time.
         throwIfAborted(taskSignal);
         const failure = selectStickyFailure(error, sessionController.signal.reason || checkpointSessionError);
-        if (!stickyCollection || archiveFailed || preparationFailed || !isRecoverableStickySessionError(failure)) {
+        if (!recoverCartCheckpoint || archiveFailed || preparationFailed || !isRecoverableConnectionError(failure)) {
           throw error;
         }
         consecutiveSessionRecoveries += 1;
@@ -1551,8 +1576,9 @@ async function runCheonyu(
         recordDiagnostic("sticky-collection-resume", { reason: stickyFailureReason(failure),
           savedThroughPage: lastCommittedPage, resumePage: nextCyclePageStart,
           cycleCommitted, attempt: consecutiveSessionRecoveries, delayMs });
+        const retryConnection = fixedProxy ? "같은 프록시 포트" : "새 스티키 세션";
         onProgress({ stage: "proxy-session", currentPage: nextCyclePageStart,
-          message: `스티키 세션이 끊겨 새 세션으로 재로그인합니다 (${consecutiveSessionRecoveries}/3). ` +
+          message: `연결이 끊겨 ${retryConnection}로 다시 로그인합니다 (${consecutiveSessionRecoveries}/3). ` +
             (collectionFinished ? "마지막 저장을 마쳤으며 장바구니 정리를 확인합니다."
               : `${lastCommittedPage === null ? "이번 실행의 저장 완료 페이지 없음" : `${lastCommittedPage}페이지까지 저장 완료`} · ` +
                 `${nextCyclePageStart ?? "시작"}페이지부터 자동으로 이어갑니다.`) });
@@ -1560,7 +1586,7 @@ async function runCheonyu(
       }
     }
 
-    if (stickyCollection) stickySession?.stop();
+    stickySession?.stop();
 
     const allProducts = Array.from(allProductsMap.values());
     const allExcludedProducts = Array.from(allExcludedProductsMap.values());
@@ -1685,7 +1711,7 @@ async function runCheonyu(
     let detailTargetCount = 0;
     let detailCandidateCount = 0;
 
-    if (config.collectionMode === "detail") {
+    if (detailCollection) {
       const uniqueDetailTargets = Array.from(
         new Map(
           allProducts
@@ -1759,10 +1785,9 @@ async function runCheonyu(
         throwIfAborted(runSignal);
 
         onProgress({
-          stage: "detail-context-rotation",
-          message:
-            `상세 ${detailPageNo}페이지 수집 전 다음 프록시의 ` +
-            "새 브라우저 컨텍스트를 준비합니다.",
+          stage: fixedProxy ? "detail" : "detail-context-rotation",
+          message: fixedProxy ? `같은 프록시로 상세 ${detailPageNo}페이지를 확인합니다.`
+            : `상세 ${detailPageNo}페이지 수집 전 다음 프록시의 새 브라우저 컨텍스트를 준비합니다.`,
           currentPage: detailPageNo,
           currentDetailIndex: completedDetailTargetCount,
           detailTargetCount: detailTargets.length,
@@ -1805,13 +1830,27 @@ async function runCheonyu(
         );
 
         detailItems.push(...pageDetailItems);
+        const pageProductIds = new Set(pageProducts.map((product) => String(product.productId)));
+        const pageInventoryItems = mergeCheonyuOptionBarcodes(
+          inventoryItems.filter((item) => pageProductIds.has(String(item.productId))),
+          pageDetailItems,
+        );
+        const missingOptionBarcodeCount = pageInventoryItems.filter((row) => row.hasOption === true && !row.barcode).length;
+        if (missingOptionBarcodeCount > 0) {
+          onProgress({
+            stage: "option-barcode",
+            level: "warn",
+            currentPage: detailPageNo,
+            missingOptionBarcodeCount,
+            message: `천유 옵션 ${missingOptionBarcodeCount}개의 바코드를 상품 상세 정보에서 확인하지 못했습니다.`,
+          });
+        }
         if (typeof onDetailPage === "function") {
-          const pageProductIds = new Set(pageProducts.map((product) => String(product.productId)));
           await onDetailPage({
             pageNo: detailPageNo,
             pageRange,
             products: pageProducts,
-            inventoryItems: inventoryItems.filter((item) => pageProductIds.has(String(item.productId))),
+            inventoryItems: pageInventoryItems,
             detailItems: pageDetailItems,
           });
         }
@@ -1821,6 +1860,7 @@ async function runCheonyu(
       throwIfAborted(runSignal);
     }
 
+    const collectedInventoryItems = detailCollection ? mergeCheonyuOptionBarcodes(inventoryItems, detailItems) : inventoryItems;
     const elapsedMs = performance.now() - startedAt;
     const soldOutIds = new Set(
       allProducts
@@ -1834,6 +1874,7 @@ async function runCheonyu(
       }
     }
 
+    throwIfAborted(runSignal);
     const soldOutProductCount = soldOutIds.size;
 
     const summary = {
@@ -1862,7 +1903,7 @@ async function runCheonyu(
       excludedProducts: allExcludedProducts,
       collectionWarnings,
       productSummaryCount: productSummaries.length,
-      inventoryRowCount: inventoryItems.length,
+      inventoryRowCount: collectedInventoryItems.length,
       popupOptionRowCount: allPopupOptionRows.length,
       cartCoverage: coverage,
       soldOutProductCount,
@@ -1910,7 +1951,7 @@ async function runCheonyu(
 
     return {
       summary,
-      inventoryItems,
+      inventoryItems: collectedInventoryItems,
       productSummaries,
       products: allProducts,
       detailItems,

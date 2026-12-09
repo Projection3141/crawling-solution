@@ -50,7 +50,7 @@ test("프록시 교체 페이지 설정은 기본 10이며 안전한 정수로 �
 test("천유 수집과 배치는 프록시 없이 IPC를 보내지 않고 과자생각은 유지한다", async () => {
   const calls = [];
   const selected = { localCredentialId: "member", accountId: "fixture", accountPw: "fixture" };
-  const context = uiFunctions(["requireRegisteredAccountPayload", "requireCheonyuProxyPayload", "startCollectionPayload", "startCollectionBatch"], {
+  const context = uiFunctions(["prepareCollectionPayload", "requireRegisteredAccountPayload", "requireCheonyuProxyPayload", "startCollectionPayload", "startCollectionBatch"], {
     state: { accounts: [{ id: "member", loginId: "fixture", password: "fixture" }], defaults: { envDefaults: { mall: "cheonyu" } } },
     withCollectionRetryAccounts: payload => payload,
     window: { collectorApp: {
@@ -68,6 +68,13 @@ test("천유 수집과 배치는 프록시 없이 IPC를 보내지 않고 과자
   await context.startCollectionPayload({ ...selected, mall: "ccdome" });
   await context.startCollectionPayload({ ...selected, mall: "cheonyu", proxyProfileId: "fixture" });
   assert.equal(calls.length, 2);
+
+  const soldOut = { mall: "cheonyu", collectionKind: "changes", changeType: "soldOut" };
+  context.state.accounts = [];
+  await assert.rejects(context.startCollectionPayload(soldOut), /프록시를 먼저 선택/);
+  await context.startCollectionPayload({ ...soldOut, proxyProfileId: "fixture",
+    ...selected, retryAccounts: [selected] });
+  assert.deepEqual({ ...calls.at(-1) }, { ...soldOut, proxyProfileId: "fixture" });
 });
 
 test("환경 계정이 있어도 등록 계정만 표시하고 계정 미등록·미선택·삭제 시 실행하지 않는다", async () => {
@@ -75,10 +82,10 @@ test("환경 계정이 있어도 등록 계정만 표시하고 계정 미등록�
   const select = { value: "", children: [], replaceChildren() { this.children = []; }, append(node) { this.children.push(node); } };
   const state = { accounts: [], defaults: { envDefaults: { mall: "cheonyu", hasAccountId: true, hasAccountPw: true } } };
   const elements = { accountSelect: select, accountHelp: { textContent: "" }, mall: { value: "cheonyu" }, category: { value: "" } };
-  const context = uiFunctions(["getSelectedAccount", "updateAccountHelp", "renderAccountSelect", "buildPayload",
-    "requireRegisteredAccountPayload", "requireCheonyuProxyPayload", "startCollectionPayload", "startCollectionBatch"], {
+  const context = uiFunctions(["getAccountsForMall", "getSelectedMall", "getSelectedAccount", "updateAccountHelp", "renderAccountSelect", "buildPayload",
+    "prepareCollectionPayload", "requireRegisteredAccountPayload", "requireCheonyuProxyPayload", "startCollectionPayload", "startCollectionBatch"], {
     state, elements, SELECTED_ACCOUNT_STORAGE_KEY: "selected",
-    brandCollectionView: { setAccounts() {} }, optionBarcodeView: { setAccounts() {} },
+    withCollectionRetryAccounts: payload => payload,
     document: { createElement: () => ({ value: "", textContent: "" }) },
     localStorage: { getItem: key => stored.get(key), setItem: (key, value) => stored.set(key, value), removeItem: key => stored.delete(key) },
     window: { collectorApp: { start() { assert.fail("must not send an IPC request"); }, startBatch() { assert.fail("must not send an IPC batch"); } } },
@@ -104,6 +111,7 @@ test("천유 장바구니·계정 생성은 프록시 미선택 시 시작하지
     cartCheonyuAccountSelect: { value: "cheonyu" }, cartCcdomeAccountSelect: { value: "ccdome" },
     cartCheonyuProxyProfileSelect: { value: "" }, browserMode: { value: "show-no-images" },
     cheonyuProxyProfileSelect: { value: "", focus() {} },
+    cheonyuSignupButtons: [{ disabled: false }, { disabled: false }],
   };
   const status = { hidden: true, textContent: "" }; let signupCalls = 0;
   const context = uiFunctions(["buildCartBatchPayload", "createCheonyuAccount"], {
@@ -116,17 +124,270 @@ test("천유 장바구니·계정 생성은 프록시 미선택 시 시작하지
   selections.cartCheonyuAccountSelect.value = "cheonyu";
   selections.cartCheonyuProxyProfileSelect.value = "fixture";
   assert.equal(context.buildCartBatchPayload().proxyProfileId, "fixture");
-  const button = { disabled: false };
-  await context.createCheonyuAccount({ currentTarget: button });
+  await context.createCheonyuAccount();
   assert.equal(signupCalls, 0);
-  assert.equal(button.disabled, false);
+  assert.ok(selections.cheonyuSignupButtons.every(button => !button.disabled));
   assert.equal(status.hidden, false);
   assert.match(status.textContent, /프록시를 먼저 선택/);
 });
 
+test("천유 계정 생성 확인 후 목록 등록에 실패해도 생성 결과는 성공이다", async () => {
+  const status = { hidden: true, textContent: "" };
+  const buttons = [{ disabled: false }, { disabled: false }];
+  const context = uiFunctions(["createCheonyuAccount"], {
+    elements: { cheonyuProxyProfileSelect: { value: "proxy" }, cheonyuSignupButtons: buttons },
+    document: { querySelector: () => status },
+    window: { collectorApp: { runTestAccountSignup: async () => ({ id: "fixture", pw: "fixture" }) } },
+    registerCreatedCheonyuAccount() { throw new Error("Fixture storage error"); },
+  });
+  const pending = context.createCheonyuAccount();
+  assert.ok(buttons.every(button => button.disabled));
+  assert.equal((await context.createCheonyuAccount()).outcome, "busy");
+  const result = await pending;
+
+  assert.equal(result.outcome, "success");
+  assert.equal(result.listRegistrationFailed, true);
+  assert.ok(buttons.every(button => !button.disabled));
+  assert.match(status.textContent, /가입을 완료했지만 등록 계정 목록에 추가하지 못했습니다/);
+});
+
+test("천유 생성 결과를 등록하면 기존 분류를 유지하고 새 계정은 천유로 저장한다", () => {
+  const previous = [{ id: "old" }, { id: "snack", mall: "ccdome" }];
+  const storage = new Map([["accounts", JSON.stringify(previous)]]);
+  const context = uiFunctions(["registerCreatedCheonyuAccount", "saveRegisteredAccount", "readStoredAccounts", "writeStoredAccounts"], {
+    ACCOUNT_STORAGE_KEY: "accounts", state: { accounts: previous },
+    localStorage: { getItem: key => storage.get(key), setItem: (key, value) => storage.set(key, value) },
+    createAccountId: () => "new", renderAccountSelectors() {}, renderAccountList() {},
+  });
+  const created = context.registerCreatedCheonyuAccount({ id: "fixture", pw: "fixture" });
+  const persisted = JSON.parse(storage.get("accounts"));
+  assert.deepEqual(persisted.slice(0, 2), previous);
+  assert.equal(created.mall, "cheonyu");
+  assert.equal(persisted[2].mall, "cheonyu");
+  assert.equal(persisted[2].id, created.id);
+});
+
+function autoSignupFixture({ plan = {}, legacy = false, outcomes = [], random = () => 0.5, startMs = Date.parse("2026-12-01T03:00:00Z") } = {}) {
+  const scheduler = appSource.match(/^const AUTO_SIGNUP_STORAGE_KEY\b[^]*?^scheduleAutoSignup\(\);/m);
+  assert.ok(scheduler, "자동생성 스케줄러가 존재해야 합니다.");
+  const storageKey = "mall-collector-cheonyu-auto-signup-v2";
+  let now = startMs;
+  let savedPlan = JSON.stringify(legacy ? plan : {
+    version: 4, enabled: true, target: 1, attempts: 0, successes: 0,
+    weekStart: Date.parse("2026-11-29T15:00:00Z"),
+    dayStart: Date.parse("2026-11-30T15:00:00Z"),
+    nextAtMs: now, initialDay: false, ...plan,
+  });
+  const timers = new Map();
+  const elements = new Map();
+  let nextTimerId = 0;
+  let signupCalls = 0;
+  let registrations = 0;
+  let startFromApi;
+  let stopFromApi;
+  class FixtureDate extends Date {
+    static now() { return now; }
+  }
+
+  const context = uiFunctions(["createCheonyuAccount"], {
+    Date: FixtureDate,
+    elements: {
+      cheonyuProxyProfileSelect: { value: "fixture-proxy" },
+      cheonyuSignupButtons: [{ disabled: false }, { disabled: false }],
+    },
+    Math: Object.assign(Object.create(Math), { random }),
+    localStorage: {
+      getItem: key => key === storageKey ? savedPlan : null,
+      setItem(key, value) {
+        assert.equal(key, storageKey);
+        savedPlan = value;
+      },
+    },
+    document: {
+      querySelector(selector) {
+        if (!elements.has(selector)) elements.set(selector, { addEventListener() {}, focus() {} });
+        return elements.get(selector);
+      },
+      addEventListener() {},
+    },
+    window: {
+      collectorApp: {
+        onAutoSignupStart(callback) { startFromApi = callback; },
+        onAutoSignupStop(callback) { stopFromApi = callback; },
+        async runTestAccountSignup() {
+          const { outcome, elapsedMs = 0 } = outcomes[signupCalls++] || {};
+          now += elapsedMs;
+          if (outcome === "success") return { id: "fixture", pw: "fixture" };
+          if (outcome === "canceled") return { canceled: true };
+          if (outcome === "failed") throw new Error("fixture failure");
+          return { outcome };
+        },
+      },
+      addEventListener() {},
+      setTimeout(callback, delay) {
+        const id = ++nextTimerId;
+        timers.set(id, { callback, delay });
+        return id;
+      },
+      clearTimeout: id => timers.delete(id),
+    },
+    registerCreatedCheonyuAccount() {
+      registrations++;
+      return { name: "fixture" };
+    },
+  });
+  vm.runInContext(scheduler[0], context);
+
+  return {
+    get now() { return now; },
+    get plan() { return JSON.parse(savedPlan); },
+    get calls() { return signupCalls; },
+    get registrations() { return registrations; },
+    get scheduleMessage() { return elements.get("#autoSignupScheduleStatus")?.textContent; },
+    get modalMessage() { return elements.get("#autoSignupModalMessage")?.textContent; },
+    get delay() { return [...timers.values()][0]?.delay; },
+    startFromApi(weeklyCount) {
+      return startFromApi({ weeklyCount });
+    },
+    stopFromApi() {
+      stopFromApi();
+    },
+    openSettings() {
+      context.openAutoSignupModal();
+      return elements.get("#autoSignupWeeklyCount").value;
+    },
+    setTarget(value) {
+      elements.get("#autoSignupWeeklyCount").valueAsNumber = value;
+      context.startAutoSignup();
+    },
+    async runTimer() {
+      assert.equal(timers.size, 1);
+      const [id, { callback, delay }] = timers.entries().next().value;
+      timers.delete(id);
+      now += delay;
+      callback();
+      await new Promise(resolve => setImmediate(resolve));
+    },
+  };
+}
+
+test("천유 자동생성은 실패와 취소를 5분 내 다른 시각에 재시도하고 등록 성공으로 목표를 채운다", async () => {
+  let random = 0.2;
+  const fixture = autoSignupFixture({
+    outcomes: [{ outcome: "failed", elapsedMs: 6 * 60_000 }, { outcome: "canceled" }, { outcome: "success" }],
+    random: () => random,
+  });
+  assert.equal(fixture.delay, 0);
+
+  await fixture.runTimer();
+  assert.equal(fixture.plan.successes, 0);
+  const firstRetry = fixture.delay;
+  assert.ok(firstRetry > 0 && firstRetry <= 5 * 60_000);
+  assert.equal(fixture.plan.nextAtMs, fixture.now + firstRetry);
+
+  random = 0.8;
+  await fixture.runTimer();
+  assert.equal(fixture.plan.successes, 0);
+  assert.ok(fixture.delay > firstRetry && fixture.delay <= 5 * 60_000);
+
+  await fixture.runTimer();
+  assert.equal(fixture.calls, 3);
+  assert.equal(fixture.plan.successes, 1);
+  assert.equal(fixture.delay, Date.parse("2026-12-06T15:00:00Z") - fixture.now);
+});
+
+test("기존 일일 자동생성은 주간 목표를 입력하면 보관된 성공 건수부터 이어간다", async () => {
+  const fixture = autoSignupFixture({
+    legacy: true,
+    plan: { dayKey: "2026-11-30", enabled: true, target: 4, attempts: 4, successes: 2 },
+    outcomes: [{ outcome: "success" }],
+  });
+  assert.equal(fixture.delay, undefined);
+  assert.equal(fixture.openSettings(), "");
+  for (const invalid of [NaN, 0, -1, 2.5]) {
+    fixture.setTarget(invalid);
+    assert.match(fixture.modalMessage, /1 이상의 정수/);
+    assert.equal(fixture.delay, undefined);
+  }
+
+  fixture.setTarget(5);
+  assert.equal(fixture.plan.target, 5);
+  assert.equal(fixture.plan.successes, 2);
+  await fixture.runTimer();
+  assert.equal(fixture.calls, 1);
+  assert.equal(fixture.plan.successes, 3);
+  assert.equal(fixture.openSettings(), 5);
+  fixture.setTarget(3);
+  assert.match(fixture.scheduleMessage, /주간 생성 목표 달성.*3\/3개/);
+});
+
+test("천유 자동생성은 자정이 지나도 목표를 이어가고 월요일만 성공 건수를 초기화한다", async () => {
+  const startMs = Date.parse("2026-12-05T08:59:30Z");
+  const fixture = autoSignupFixture({
+    startMs,
+    plan: { target: 2, successes: 1, attempts: 1, nextAtMs: 0, dayStart: Date.parse("2026-12-04T15:00:00Z") },
+    outcomes: [{ outcome: "success" }, { outcome: "success" }],
+  });
+  await fixture.runTimer();
+  assert.equal(fixture.calls, 0);
+  assert.equal(fixture.plan.successes, 1);
+  await fixture.runTimer();
+  assert.equal(fixture.calls, 1);
+  assert.equal(fixture.plan.successes, 2);
+  assert.equal(fixture.delay, Date.parse("2026-12-06T15:00:00Z") - fixture.now);
+
+  await fixture.runTimer();
+  assert.equal(fixture.calls, 1);
+  assert.equal(fixture.plan.successes, 0);
+  assert.equal(fixture.plan.attempts, 0);
+  assert.equal(fixture.plan.target, 2);
+  await fixture.runTimer();
+  assert.equal(fixture.calls, 2);
+  assert.equal(fixture.plan.successes, 1);
+});
+
+test("API에서 천유 자동생성을 중지하면 예약을 지우고 중지 상태를 복원한다", () => {
+  const fixture = autoSignupFixture({ plan: { target: 6, attempts: 2, successes: 1 } });
+  assert.equal(fixture.delay, 0);
+  fixture.stopFromApi();
+  fixture.stopFromApi();
+  assert.equal(fixture.delay, undefined);
+  assert.equal(fixture.calls, 0);
+  assert.equal(fixture.plan.enabled, false);
+  assert.equal(fixture.plan.target, 6);
+  assert.equal(fixture.plan.successes, 1);
+  assert.match(fixture.scheduleMessage, /자동생성 중지됨/);
+  assert.equal(autoSignupFixture({ plan: fixture.plan }).delay, undefined);
+});
+
+test("API에서 천유 자동생성을 시작하고 재개해도 이번 주 성공 건수가 이어진다", async () => {
+  const fixture = autoSignupFixture({
+    legacy: true,
+    plan: { dayKey: "2026-11-30", attempts: 2, successes: 1 },
+    outcomes: [{ outcome: "success" }],
+  });
+  assert.equal(fixture.startFromApi().code, "APP_AUTO_SIGNUP_TARGET_REQUIRED");
+  assert.equal(fixture.delay, undefined);
+  assert.equal(fixture.startFromApi(3).enabled, true);
+  assert.equal(fixture.plan.target, 3);
+  assert.equal(fixture.plan.successes, 1);
+  assert.equal(fixture.delay, 0);
+
+  fixture.stopFromApi();
+  assert.equal(fixture.delay, undefined);
+  assert.equal(fixture.startFromApi().enabled, true);
+  const signup = fixture.runTimer();
+  assert.equal(fixture.startFromApi().enabled, true);
+  assert.equal(fixture.startFromApi(5).code, "APP_AUTO_SIGNUP_BUSY");
+  await signup;
+  assert.equal(fixture.calls, 1);
+  assert.equal(fixture.plan.successes, 2);
+  assert.equal(autoSignupFixture({ plan: fixture.plan }).plan.enabled, true);
+});
+
 test("접속 테스트는 천유 하위 도메인·끝점에도 프록시를 요구하고 다른 URL은 직접 테스트한다", async t => {
   process.env.PLAYWRIGHT_BROWSERS_PATH ||= "0";
-  const { chromium } = require("playwright");
+  const { chromium } = require("rebrowser-playwright");
   const browser = await chromium.launch({ headless: true });
   t.after(() => browser.close());
   const context = await browser.newContext(); await context.setOffline(true);
@@ -273,6 +534,10 @@ test("실패 안내는 실제 저장 범위를 표시하고 역순·중간 누�
   assert.match(getRunCheckpointMessage(run), /저장된 상세 페이지: 4페이지/);
   run.progress.savedCheckpoint.savedPages = [];
   assert.equal(getRunCheckpointMessage(run), "");
+  Object.assign(run.progress.savedCheckpoint, { partialPage: 2, missingProductIds: ["73001", "73002"] });
+  assert.equal(getRunCheckpointMessage(run), "2페이지 부분 저장 · 재고 미확인 2개 (상품 번호 73001, 73002)");
+  Object.assign(run.progress.savedCheckpoint, { partialPage: 3, pageOrder: "asc", savedPages: [2], savedThroughPage: 2 });
+  assert.match(getRunCheckpointMessage(run), /저장 완료 2페이지.*3페이지 부분 저장.*73001, 73002/);
   run.status = "completed";
   assert.equal(getRunCheckpointMessage(run), "");
 });
@@ -297,7 +562,7 @@ test("실패 실행 박스는 오류와 저장 범위·진단 파일 경로를 �
     message: "수집 실패", savedCheckpoint: { pageStart: 2, pageEnd: 10, savedThroughPage: 4, savedPages: [2, 3, 4] },
   } });
   const texts = card.children.map((item) => item.textContent);
-  assert.ok(texts.includes("<error>"));
+  assert.ok(texts.includes("실패 원인 · <error>"));
   assert.ok(texts.includes("2페이지부터 10페이지까지 작업 도중 실패로 4페이지까지 저장되었습니다."));
   assert.ok(texts.includes("진단 기록 경로: C:/fixture/run.jsonl (설정 폴더에서 확인)"));
   const failedLogCard = context.createRunCard({ id: "fixture", status: "failed", diagnosticLogPath: "C:/fixture/run.jsonl", diagnosticLogError: "진단 기록 파일을 저장하지 못했습니다." });

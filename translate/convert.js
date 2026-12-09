@@ -1,15 +1,11 @@
 // translate/convert.js
 // 목적: 씨티은행 엔화 환율을 주기적으로 갱신·기록하고 원화 가격을 엔화로 환산한다.
 
-const fs = require("node:fs/promises");
-const path = require("node:path");
+const { EXCHANGE_ARCHIVE_PATH } = require("../src/utils/archive-types");
+const { updateExchangeArchive } = require("../src/utils/exchange-rate-archive");
 
 const CITI_EXCHANGE_URL =
   "https://www.citibank.co.kr/FxdExrt0100.act";
-const WON_TO_YEN_RATE_PATH = path.resolve(
-  __dirname,
-  "wonToYenRate.json",
-);
 const KOREA_TIME_ZONE = "Asia/Seoul";
 const FETCH_TIMEOUT_MS = 15000;
 const FETCH_RETRY_COUNT = 3;
@@ -28,7 +24,7 @@ const dateTimeFormatter = new Intl.DateTimeFormat("en-US", {
 let currentRate = null;
 let refreshPromise = null;
 let refreshHour = null;
-let historyQueue = Promise.resolve();
+const archiveListeners = new Set();
 
 function getKoreaDateTimeParts(value = new Date()) {
   const date = value instanceof Date
@@ -279,64 +275,15 @@ async function fetchCitiJpyRateWithRetry(options = {}) {
   throw lastError;
 }
 
-async function readRateHistory() {
-  try {
-    const text = await fs.readFile(WON_TO_YEN_RATE_PATH, "utf8");
-    const value = JSON.parse(text.replace(/^\uFEFF/, "").trim() || "[]");
-
-    if (!Array.isArray(value)) {
-      throw new TypeError("wonToYenRate.json must contain an array.");
-    }
-
-    return value;
-  } catch (error) {
-    if (error?.code === "ENOENT") {
-      return [];
-    }
-
-    throw error;
-  }
+async function saveRateHistory(value, rateInfo, options) {
+  const records = await updateExchangeArchive(value, rateInfo, options);
+  for (const notify of archiveListeners) await notify(records);
+  return records;
 }
 
-function writeDailyRate(rateInfo, value = new Date()) {
-  const task = historyQueue.then(async () => {
-    const date = formatKoreaDate(value);
-    const history = await readRateHistory();
-    const dailyRate = {
-      date,
-      rate: rateInfo.rate,
-      revRate: rateInfo.revRate,
-    };
-    const existingIndex = history.findIndex(
-      (item) => item?.date === date,
-    );
-
-    if (existingIndex >= 0) {
-      history[existingIndex] = dailyRate;
-    } else {
-      history.push(dailyRate);
-    }
-
-    history.sort((left, right) =>
-      String(left?.date ?? "").localeCompare(
-        String(right?.date ?? ""),
-      ));
-
-    const temporaryPath = `${WON_TO_YEN_RATE_PATH}.${process.pid}.tmp`;
-
-    await fs.writeFile(
-      temporaryPath,
-      `${JSON.stringify(history, null, 2)}\n`,
-      "utf8",
-    );
-    await fs.rename(temporaryPath, WON_TO_YEN_RATE_PATH);
-
-    return dailyRate;
-  });
-
-  historyQueue = task.catch(() => undefined);
-
-  return task;
+async function writeDailyRate(rateInfo, value = new Date()) {
+  const history = await saveRateHistory(value, rateInfo, { replaceToday: true });
+  return history.find(item => item.date === formatKoreaDate(value));
 }
 
 function refreshCurrentRate({
@@ -374,7 +321,8 @@ function refreshCurrentRate({
       };
 
       currentRate = nextRate;
-
+      // 상품 가격 환산이 그날의 첫 성공 조회일 수도 있다.
+      await saveRateHistory(now, nextRate).catch(error => console.error("[EXCHANGE ARCHIVE]", error));
       return { ...nextRate };
     })();
 
@@ -489,12 +437,23 @@ function millisecondsUntilNextHour(value = new Date()) {
 
 function createWonToYenRateScheduler({
   onError = (error) => console.error("[EXCHANGE RATE]", error),
+  onArchiveSaved = () => {},
 } = {}) {
   let stopped = true;
   let timer = null;
   let controller = null;
   let runPromise = null;
   let pendingScheduledRun = null;
+
+  async function notifyArchive(records) {
+    if (!stopped) {
+      try {
+        await onArchiveSaved(records);
+      } catch (error) {
+        onError(error);
+      }
+    }
+  }
 
   function clearTimer() {
     if (timer) {
@@ -520,18 +479,12 @@ function createWonToYenRateScheduler({
         return;
       }
 
-      // 그날 환율 기록하는 시각
-      void runNow({
-        now: scheduledAt,
-        persistDaily:
-          getKoreaDateTimeParts(scheduledAt).hour === "00",
-      });
+      void runNow({ now: scheduledAt });
     }, millisecondsUntilNextHour());
   }
 
   function runNow({
     now = new Date(),
-    persistDaily = false,
   } = {}) {
     if (stopped) {
       return Promise.resolve(null);
@@ -546,21 +499,17 @@ function createWonToYenRateScheduler({
     controller = runController;
 
     runPromise = (async () => {
+      let retained;
       try {
+        retained = await updateExchangeArchive(now);
         const expectedHour = formatKoreaHour(now);
-        const rateInfo = currentRate?.hour === expectedHour
-          ? { ...currentRate }
-          : await refreshCurrentRate({
-            signal: runController.signal,
-            now,
-          });
-
-        if (persistDaily) {
-          await writeDailyRate(rateInfo, now);
+        if (currentRate?.hour === expectedHour) {
+          await saveRateHistory(now, currentRate);
+          return { ...currentRate };
         }
-
-        return rateInfo;
+        return await refreshCurrentRate({ signal: runController.signal, now });
       } catch (error) {
+        if (retained) await notifyArchive(retained);
         if (!stopped && error?.name !== "AbortError") {
           onError(error);
         }
@@ -576,13 +525,8 @@ function createWonToYenRateScheduler({
         if (!stopped && pendingScheduledRun) {
           const pendingAt = pendingScheduledRun;
 
-          // 기록하는 시각이 지나서 다음 시각에 기록해야 하는 경우, 즉시 기록하도록 함
           pendingScheduledRun = null;
-          void runNow({
-            now: pendingAt,
-            persistDaily:
-              getKoreaDateTimeParts(pendingAt).hour === "00",
-          });
+          void runNow({ now: pendingAt });
         }
       }
     })();
@@ -596,12 +540,14 @@ function createWonToYenRateScheduler({
     }
 
     stopped = false;
+    archiveListeners.add(notifyArchive);
     scheduleNext();
-    void runNow({ persistDaily: false });
+    void runNow();
   }
 
   function stop() {
     stopped = true;
+    archiveListeners.delete(notifyArchive);
     clearTimer();
     pendingScheduledRun = null;
     controller?.abort();
@@ -622,7 +568,7 @@ function createWonToYenRateScheduler({
 
 module.exports = {
   CITI_EXCHANGE_URL,
-  WON_TO_YEN_RATE_PATH,
+  WON_TO_YEN_RATE_PATH: EXCHANGE_ARCHIVE_PATH,
   convertWonToYen,
   createConversionSnapshot,
   createWonToYenRateScheduler,

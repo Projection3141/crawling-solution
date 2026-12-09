@@ -2,10 +2,10 @@ const fs = require("node:fs/promises");
 const os = require("node:os");
 const path = require("node:path");
 const { spawn } = require("node:child_process");
-const { chromium } = require("playwright");
+const { chromium } = require("rebrowser-playwright");
 const { normalizeTestUrl } = require("./connection-test");
 const { resolveUserAgent } = require("../src/config");
-const { createCollectionProxy, inferProxyProvider } = require("../src/utils/collection-proxy");
+const { createCollectionProxy, ensureDataImpulseTaskProxy, inferProxyProvider } = require("../src/utils/collection-proxy");
 const { getLightweightLaunchArgs, installLightweightNetworkPolicy } = require("../src/utils/browser");
 const { createBrowserTestProxy } = require("./browser-test-proxy");
 const { requireProxy } = require("../src/utils/required-proxy");
@@ -71,16 +71,15 @@ function createBrowserTester({ getProxy, browserType = chromium, spawnProcess = 
     const profile = getProxy(profileId);
     let proxy = requireProxy(profile, "브라우저 테스트");
     const provider = profile.provider || inferProxyProvider(proxy.server);
-    if (["decodo", "dataimpulse"].includes(provider)) proxy = createCollectionProxy(proxy, true, provider);
+    proxy = provider === "decodo" ? createCollectionProxy(proxy, true, provider) : ensureDataImpulseTaskProxy(proxy, provider);
 
     let browser;
     let relay;
     let child;
     let profileDirectory;
     let closing;
-    const session = { close() {
+    const session = { proxy, close() {
       closing = (closing || Promise.resolve()).then(async () => {
-        sessions.delete(session);
         const currentChild = child;
         const currentRelay = relay;
         const currentBrowser = browser;
@@ -90,7 +89,7 @@ function createBrowserTester({ getProxy, browserType = chromium, spawnProcess = 
         await currentRelay?.close();
         await currentBrowser?.close().catch(() => {});
         if (currentProfile) await removeProfile(currentProfile);
-      });
+      }).finally(() => sessions.delete(session));
       return closing;
     } };
     sessions.add(session);
@@ -98,7 +97,7 @@ function createBrowserTester({ getProxy, browserType = chromium, spawnProcess = 
       if (input.mode === "chrome") {
         const executable = await findInstalledChrome(env, fileSystem);
         if (disposed) throw new Error("앱이 종료 중입니다.");
-        relay = await createRelay(proxy);
+        relay = await createRelay(session.proxy);
         if (disposed) throw new Error("앱이 종료 중입니다.");
         profileDirectory = await fileSystem.mkdtemp(path.join(temporaryDirectory, PROFILE_PREFIX));
         if (disposed) throw new Error("앱이 종료 중입니다.");
@@ -112,8 +111,9 @@ function createBrowserTester({ getProxy, browserType = chromium, spawnProcess = 
         browser = await browserType.launch({ headless: false, args: getLightweightLaunchArgs(settings), timeout: 15000 });
         browser.on("disconnected", () => { void session.close().catch(() => {}); });
         if (disposed) throw new Error("앱이 종료 중입니다.");
-        const context = await browser.newContext({ proxy, viewport: { width: 1440, height: 1000 },
+        const context = await browser.newContext({ proxy: session.proxy, viewport: { width: 1440, height: 1000 },
           userAgent: resolveUserAgent({}, env, "cheonyu") });
+        if (disposed) throw new Error("앱이 종료 중입니다.");
         const policy = await installLightweightNetworkPolicy(context, settings);
         const page = await context.newPage();
         page.on("close", () => { void session.close().catch(() => {}); });
@@ -121,10 +121,10 @@ function createBrowserTester({ getProxy, browserType = chromium, spawnProcess = 
         await page.goto(url, { waitUntil: "domcontentloaded", timeout: 60000 });
       }
       if (disposed) throw new Error("앱이 종료 중입니다.");
-      return { mode: input.mode, requestedUrl: url, proxyName: profile.name,
-        message: input.mode === "chrome"
-          ? `${profile.name} 프록시를 사용하는 PC Chrome 실행을 요청했습니다. 열린 창에서 직접 확인하세요.`
-          : `${profile.name} 프록시를 사용하는 Chromium을 열었습니다. 열린 창에서 직접 확인하세요.` };
+      const opened = input.mode === "chrome"
+        ? `${profile.name} 프록시를 사용하는 PC Chrome 실행을 요청했습니다. 열린 창에서 직접 확인하세요.`
+        : `${profile.name} 프록시를 사용하는 Chromium을 열었습니다. 열린 창에서 직접 확인하세요.`;
+      return { mode: input.mode, requestedUrl: url, proxyName: profile.name, message: opened };
     } catch (error) {
       await session.close();
       throw error;

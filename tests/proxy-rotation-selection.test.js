@@ -8,6 +8,7 @@ const { createCredentialStore } = require("../electron/credential-store");
 const { normalizeProxyCredentials, resolveRunConfig, toSafeConfig, getPublicDefaults } = require("../src/config");
 const { createHash } = require("node:crypto");
 const { requireProxy } = require("../src/utils/required-proxy");
+const { inferProxyProvider } = require("../src/utils/collection-proxy");
 
 function fixture(t) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "proxy-rotation-selection-"));
@@ -26,7 +27,7 @@ function fixture(t) {
 }
 
 function extractFunctions(source, names, sandbox) {
-  const context = vm.createContext({ requireProxy, ...sandbox });
+  const context = vm.createContext({ requireProxy, inferProxyProvider, ...sandbox });
   for (const name of names) {
     const match = source.match(new RegExp(`^(?:async )?function ${name}\\([^]*?^\\}`, "m"));
     assert.ok(match, `${name} exists`);
@@ -52,7 +53,7 @@ test("new collections share provider profiles while account and static connectio
       "normalizeRunInput", "prepareCollection", "assertCollectionAvailable", "launchCollection", "startCollection", "startCollectionBatch",
     ], {
       createHash, resolveRunConfig, activeRuns, runStates: new Map(),
-      collectionAccountLocks: new Map(), cartAccountLocks: new Map(), activeCartUpload: null,
+      collectionAccountLocks: new Map(), cartAccountLocks: new Map(), activeCartUpload: null, activeOptionBarcodeCollection: null,
       readPopularSurplus: () => { surplusReads++; return surplusSnapshot; },
       resolveProxyProfileInput: () => proxyInput,
       selectedOutputRoot: "fixture-output", getDefaultOutputRoot: () => "fixture-output",
@@ -66,14 +67,20 @@ test("new collections share provider profiles while account and static connectio
       localCredentialId: "registered-choice", accountId: "registered-member", accountPw: "fixture" };
     for (const collectionKind of ["", "initial", "longTerm", "shortTerm", "inventory", "newProducts", "changes"]) {
       for (const missing of [{ localCredentialId: "" }, { accountId: "" }, { accountPw: "" }]) {
-        assert.throws(() => context.startCollection({ ...input, collectionKind, ...missing }), /등록.*계정/);
+        assert.throws(() => context.startCollection({ ...input, collectionKind, changeType: "restock30", ...missing }), /등록.*계정/);
       }
     }
     assert.equal(activeRuns.size, 0, "unselected accounts never launch even when an environment account exists");
     assert.equal(configs.length, 0);
-    context.startCollection({ ...input, collectionKind: "initial" });
+    assert.throws(() => context.startCollection({ ...input, collectionKind: "initial", accountMall: "ccdome" }), /공통 또는 천유/);
+    assert.equal(activeRuns.size, 0);
+    context.startCollection({ ...input, collectionKind: "initial", accountMall: "cheonyu" });
     context.startCollection({ ...input, collectionKind: "longTerm" });
-    assert.equal(activeRuns.size, 2, `${provider}: rotating public runs share a gateway`);
+    assert.equal(activeRuns.size, 2, `${provider}: public runs can share a registered profile`);
+    if (provider === "dataimpulse") {
+      assert.notEqual(configs[0].proxy.server, configs[1].proxy.server);
+      assert.equal(configs[0].proxyRotation.length, 0);
+    }
     const best = context.startCollection({ ...input, collectionKind: "inventory", accountId: "member-a", accountPw: "fixture",
       excludePreviousSurplusStock: true });
     assert.equal(best.request.excludePreviousSurplusStock, false);
@@ -98,6 +105,8 @@ test("new collections share provider profiles while account and static connectio
       ({ ...input, inventoryProductLimit: 150 }))), /100개 단위/);
     assert.throws(() => context.startCollection({ ...shards(["popular-a"])[0], inventoryProductLimit: 99 }), /100개 단위/);
     assert.throws(() => context.startCollectionBatch(shards(["popular-a", "member-a"])));
+    assert.throws(() => context.startCollectionBatch(shards(["popular-a", "popular-b"]).map((input, index) =>
+      ({ ...input, accountMall: index === 1 ? "ccdome" : "" }))), /공통 또는 천유/);
     assert.throws(() => context.startCollectionBatch(shards(["popular-b", "popular-b"])));
     assert.throws(() => context.startCollectionBatch(shards(["popular-a", "popular-b"]).map((input, index) =>
       ({ ...input, excludePreviousSurplusStock: index === 0 }))), /같은 재고 여유상품 제외 설정/);
@@ -124,7 +133,8 @@ test("new collections share provider profiles while account and static connectio
     assert.equal(activeRuns.size, 9, "one product-change run owns both account sessions");
     assert.deepEqual(Array.from(group.request.workerAccounts), ["reference", "secondary"]);
     assert.deepEqual(Array.from(active.workers, worker => worker.config.accountId), ["reference", "secondary"]);
-    assert.equal(new Set(Array.from(active.workers, worker => worker.proxySlotKey)).size, 2);
+    assert.equal(new Set(Array.from(active.workers, worker => worker.proxySlotKey)).size, provider === "dataimpulse" ? 1 : 2);
+    if (provider === "dataimpulse") assert.equal(active.workers[0].config.proxy, active.workers[1].config.proxy);
     assert.equal(context.findActiveRunByProxySlotKey(active.workers[1].proxySlotKey), active);
     assert.throws(() => context.startCollection(changes[1]), /이미 수집/);
 
@@ -134,6 +144,27 @@ test("new collections share provider profiles while account and static connectio
     assert.ok(surplusRuns.every(run => run.request.excludePreviousSurplusStock === true));
     assert.ok(surplusRuns.every(run => activeRuns.get(run.id).popularSurplusSnapshot === surplusSnapshot));
     assert.ok(configs.slice(-2).every(config => toSafeConfig(config).excludePreviousSurplusStock === true));
+
+    const soldOut = { mall: "cheonyu", collectionKind: "changes", changeType: "soldOut", proxyProfileId: "shared-profile" };
+    const publicRun = context.startCollection(soldOut);
+    assert.equal(publicRun.request.accountName, "비로그인");
+    assert.equal(publicRun.request.workerAccounts, undefined);
+    assert.equal(activeRuns.get(publicRun.id).accountKey, "");
+    assert.equal(configs.at(-1).accountId, "");
+    assert.equal(configs.at(-1).accountPw, "");
+
+    assert.throws(() => context.startCollectionBatch([soldOut, changes[0]]), /같은 수집 유형/);
+    const previous = activeRuns.size;
+    const [legacyRun] = context.startCollectionBatch(["old-a", "old-b"].map(accountId => ({
+      ...input, ...soldOut, accountId, retryAccounts: [{ accountId: "old-retry", accountPw: "fixture" }],
+    })));
+    assert.equal(activeRuns.size, previous + 1);
+    assert.equal(legacyRun.request.accountName, "비로그인");
+    assert.equal(legacyRun.request.localCredentialId, "");
+    const legacyActive = activeRuns.get(legacyRun.id);
+    assert.equal(legacyActive.workers, undefined);
+    assert.equal(legacyActive.safeInput.accountPw, undefined);
+    assert.equal(legacyActive.safeInput.retryAccounts, undefined);
   }
 });
 
@@ -149,7 +180,7 @@ test("collection credentials never fall back to the environment or mix with it",
     }
   }
   for (const collectionKind of ["shortTerm", "inventory", "changes"]) {
-    assert.throws(() => resolveRunConfig({ mall: "cheonyu", collectionKind, ...proxyInput }, env), /등록/);
+    assert.throws(() => resolveRunConfig({ mall: "cheonyu", collectionKind, changeType: "restock30", ...proxyInput }, env), /등록/);
   }
   const anonymous = resolveRunConfig({ mall: "cheonyu", collectionKind: "newProducts", ...proxyInput }, env);
   assert.equal(anonymous.accountId, "");
@@ -164,6 +195,19 @@ test("collection credentials never fall back to the environment or mix with it",
   assert.equal(Object.hasOwn(getPublicDefaults(env).envDefaults, "hasAccountPw"), false);
 });
 
+test("collection settings accept common and matching credentials in both malls", () => {
+  for (const [mall, otherMall] of [["cheonyu", "ccdome"], ["ccdome", "cheonyu"]]) {
+    const input = { mall, accountId: "member", accountPw: "secret", pageEnd: 1, cheonyuProxyServer: "http://127.0.0.1:1" };
+    for (const collectionMode of ["general", "detail"]) {
+      const scoped = { ...input, collectionMode };
+      for (const accountMall of [undefined, null, "", mall]) {
+        assert.equal(resolveRunConfig({ ...scoped, accountMall }, {}).accountMall, accountMall ?? "");
+      }
+      assert.throws(() => resolveRunConfig({ ...scoped, accountMall: otherMall }, {}), /공통 또는 .+ 전용 계정/);
+    }
+  }
+});
+
 test("cart preparation requires a registered account before creating a run config", async () => {
   const source = fs.readFileSync(path.join(__dirname, "../electron/main.js"), "utf8");
   let resolutions = 0;
@@ -176,10 +220,16 @@ test("cart preparation requires a registered account before creating a run confi
   }
   assert.equal(resolutions, 0);
   assert.equal(context.createCartRunConfig("cheonyu", { accountId: "member", accountPw: "secret", localCredentialId: "registered" }, {}).accountId, "member");
-  const batch = extractFunctions(source, ["uploadCartItems"], {
-    activeCartUpload: null, AbortController, resolveProxyProfileInput: () => ({}),
+  const batch = extractFunctions(source, ["getCartAccount", "createCartRunConfig", "uploadCartItems"], {
+    activeCartUpload: null, AbortController, resolveProxyProfileInput: () => ({}), resolveRunConfig,
+    createAccountLockKey: () => "fixture-key", selectedOutputRoot: "fixture-output",
+    getDefaultOutputRoot: () => "fixture-output", process: { env: {} },
   });
   await assert.rejects(batch.uploadCartItems({}), /등록.*계정/);
+  for (const [site, otherSite] of [["cheonyu", "ccdome"], ["ccdome", "cheonyu"]]) {
+    const account = { accountId: "member", accountPw: "secret", localCredentialId: "registered", accountMall: otherSite };
+    await assert.rejects(batch.uploadCartItems({ accounts: { [site]: account } }), /공통 또는 .+ 전용 계정/);
+  }
 });
 
 test("legacy proxy remains enabled without rewriting saved credentials", (t) => {
@@ -294,6 +344,10 @@ test("collection rotation excludes disabled profiles, preserves order, and refus
   assert.throws(() => context.resolveProxyRotationInput("2"), /제외/);
   assert.equal(context.resolveProxyProfileInput("2").cheonyuProxyProfileId, "2", "explicit test/cart access remains possible");
   assert.equal(context.resolveProxyRotationInput("").cheonyuProxyRotation, undefined);
+  profiles.push({ id: "4", name: "DataImpulse", server: "http://gw.dataimpulse.com:823",
+    username: "fixture", password: "fixture", includeInRotation: false });
+  assert.equal(context.resolveProxyRotationInput("4").cheonyuProxyProfileId, "4");
+  assert.equal(context.resolveProxyRotationInput("4").cheonyuProxyRotation, undefined);
 });
 
 test("proxy editor sends rotation inclusion without sending a blank password", async () => {
@@ -327,20 +381,24 @@ test("excluding a repeat plan's starting proxy cancels that reservation without 
     repeatPlans: new Map([
       ["excluded-run", { basePayload: { proxyProfileId: "excluded" } }],
       ["included-run", { basePayload: { proxyProfileId: "included" } }],
+      ["sticky-run", { basePayload: { proxyProfileId: "sticky" } }],
     ]),
-    repeatTimers: new Map([["excluded-run", 1], ["included-run", 2]]),
+    repeatTimers: new Map([["excluded-run", 1], ["included-run", 2], ["sticky-run", 3]]),
     repeatLaunching: new Set(),
   };
   const canceled = [];
-  const context = extractFunctions(app, ["clearRepeatPlan", "applyCredentialProfiles"], {
+  const context = extractFunctions(app, ["clearRepeatPlan", "isDataImpulseProfile", "applyCredentialProfiles"], {
     state, window: { clearTimeout: (id) => canceled.push(id) },
     renderProxyProfileSelects() {}, renderOpenAiProfileSelect() {}, renderProxyProfileList() {}, renderOpenAiProfileList() {},
-    connectionTestView: { setProxies(profiles) { assert.equal(profiles.length, 2, "excluded proxies remain manually testable"); } },
+    connectionTestView: { setProxies(profiles) { assert.equal(profiles.length, 3, "excluded proxies remain manually testable"); } },
+    oliveYoungCollectionView: { setCredentialProfiles() {} }, individualView: { setWorker() {} },
   });
   context.applyCredentialProfiles({ proxies: [
     { id: "excluded", includeInRotation: false }, { id: "included", includeInRotation: true },
+    { id: "sticky", provider: "dataimpulse", includeInRotation: false },
   ] });
   assert.equal(state.repeatPlans.has("excluded-run"), false);
   assert.equal(state.repeatPlans.has("included-run"), true);
+  assert.equal(state.repeatPlans.has("sticky-run"), true);
   assert.deepEqual(canceled, [1]);
 });

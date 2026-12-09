@@ -4,7 +4,7 @@ const { test } = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs/promises");
 const path = require("node:path");
-const { chromium } = require("playwright");
+const { chromium } = require("rebrowser-playwright");
 const { load } = require("cheerio");
 const { getPublicDefaults } = require("../src/config");
 
@@ -24,7 +24,7 @@ test("new product scope validates up to fifty comma-separated IDs and keeps othe
       accounts: [{ id: "member", name: "등록 계정", loginId: "fixture-member", password: "fixture-password" }],
       credentialProfiles: { proxies: [{ id: "proxy", name: "프록시", provider: "dataimpulse" }], openAiKeys: [] },
     };
-    const view = window.createLifecycleCollectionView({ document, getState: () => state,
+    const view = window.createLifecycleCollectionView({ document, getState: () => state, getAccounts: () => state.accounts,
       start: async input => window.scopeInputs.push(input), chooseOutput: async () => {}, getOutputDirectory: () => "fixture-output" });
     view.refresh();
   });
@@ -34,18 +34,29 @@ test("new product scope validates up to fifty comma-separated IDs and keeps othe
   const submit = page.locator("#lifecycleSubmit");
   const message = page.locator("#lifecycleMessage");
   assert.equal(await scope.isVisible(), false);
+  assert.equal(await page.locator("#lifecycleDelay").isVisible(), false);
+  assert.equal(await page.locator("#lifecycleOpenAi").isVisible(), false);
+  assert.equal(await page.locator("#lifecycleRepeatDays").isVisible(), false);
   await kind.selectOption("newProducts");
+  assert.equal(await page.locator("#lifecycleDelay").isVisible(), true);
+  assert.equal(await page.locator("#lifecycleOpenAi").isVisible(), true);
   assert.equal(await scope.isVisible(), true);
   assert.equal(await scope.inputValue(), "recentMonths");
   assert.deepEqual(await scope.locator("option").allTextContents(), ["신규 출시(2달)", "상품 번호로 선택"]);
+  assert.match(await page.locator("#lifecycleKindHelp").innerText(), /아카이브에 없는 상품.*로그인해 상세 정보 팝업/);
   assert.equal(await ids.isVisible(), false);
   await page.locator("#lifecycleProxy").selectOption("proxy");
   await page.locator("#lifecycleAccount").selectOption("member");
   await submit.click();
-  assert.equal(await page.evaluate(() => window.scopeInputs.at(-1).newProductScope), "recentMonths");
-  assert.equal(await page.evaluate(() => Object.hasOwn(window.scopeInputs.at(-1), "newProductIds")), false);
+  const recent = await page.evaluate(() => window.scopeInputs.at(-1));
+  assert.equal(recent.newProductScope, "recentMonths");
+  assert.equal(Object.hasOwn(recent, "newProductIds"), false);
+  assert.equal(recent.localCredentialId, "member");
+  assert.equal(recent.accountId, "fixture-member");
+  assert.equal(recent.accountPw, "fixture-password");
 
   await scope.selectOption("productIds");
+  assert.match(await page.locator("#lifecycleKindHelp").innerText(), /입력한 상품 번호.*로그인해 상세 정보 팝업/);
   assert.equal(await ids.isVisible(), true);
   assert.equal(await ids.isEnabled(), true);
   for (const invalid of ["", "1,,2", "1,", "word", "-1", "0", "01", "1.2", "1e3"]) {
@@ -61,6 +72,8 @@ test("new product scope validates up to fifty comma-separated IDs and keeps othe
   assert.equal(selected.newProductScope, "productIds");
   assert.deepEqual(selected.newProductIds, fifty);
   assert.equal(selected.localCredentialId, "member");
+  assert.equal(selected.accountId, recent.accountId);
+  assert.equal(selected.accountPw, recent.accountPw);
   assert.equal(selected.proxyProfileId, "proxy");
   for (const tooMany of [[...fifty, "99000"].join(","), Array(51).fill("97000").join(",")]) {
     await ids.fill(tooMany);
@@ -122,6 +135,7 @@ test("new collection UI shares execution status, cancellation and repeat schedul
     window.fixtureInputs = [];
     window.fixtureBatches = [];
     window.fixtureBrowserCalls = [];
+    window.fixtureOliveYoungInputs = [];
     window.fixtureDelays = [];
     const nativeSetTimeout = window.setTimeout.bind(window);
     let latestRepeat;
@@ -144,9 +158,15 @@ test("new collection UI shares execution status, cancellation and repeat schedul
     const state = () => ({ runs: window.fixtureRuns, activeRunCount: window.fixtureRuns.filter(run => run.status === "running").length, shipping: {}, cart: {} });
     const startRun = input => {
       window.fixtureInputs.push(input);
+      const soldOutProgress = input.changeType === "soldOut" ? {
+        pageRange: { pageStart: 1, pageEnd: 60, collectedLastPage: 21, collectedPageCount: 3 },
+        workers: Array.from({ length: 5 }, (_, index) => ({ index, status: "running",
+          pageStart: index * 10 + 1, pageEnd: (index + 1) * 10, currentPage: index * 10 + 1,
+          completedPageCount: index < 3 ? 1 : 0 })),
+      } : {};
       const run = { id: `fixture-${window.fixtureInputs.length}`, status: "running", startedAtMs: Date.now(),
-        request: { ...input, accountName: input.collectionKind === "newProducts" && !input.accountId ? "비로그인" : input.accountName },
-        progress: { stage: "collecting", message: "페이지 수집 중", collectedProductCount: 25 }, files: {}, summary: null };
+        request: { ...input, accountName: input.accountId ? input.accountName : "비로그인" },
+        progress: { stage: "collecting", message: "페이지 수집 중", collectedProductCount: 25, ...soldOutProgress }, files: {}, summary: null };
       window.fixtureRuns.unshift(run);
       return run;
     };
@@ -157,8 +177,26 @@ test("new collection UI shares execution status, cancellation and repeat schedul
         if (input.mode === "chromium") await new Promise(resolve => { window.fixtureBrowserRelease = resolve; });
         return { mode: input.mode, requestedUrl: input.url, proxyName: "DataImpulse 테스트", message: `${input.mode} 브라우저 실행 요청을 보냈습니다.` };
       },
+      onOliveYoungProgress: listener => {
+        window.fixtureOliveYoungProgress = listener;
+        return () => { window.fixtureOliveYoungProgress = null; };
+      },
+      collectOliveYoung: input => {
+        window.fixtureOliveYoungInputs.push(input);
+        return new Promise((resolve, reject) => { window.fixtureOliveYoungRun = { resolve, reject }; });
+      },
+      cancelOliveYoung: async () => {
+        window.fixtureOliveYoungRun.reject(new Error("올리브영 수집이 취소되었습니다."));
+      },
       getBrands: async () => ({ brands: [], recent: [], used: 0, remaining: 10, limit: 10 }),
-      getDefaults: async () => ({ ...defaults, app: { version: "fixture" } }),
+      getDefaults: async () => ({ ...defaults, app: { version: "fixture" },
+        cheonyuRequestLimits: { maxConcurrent: 2, minStartIntervalMs: 2000 },
+        cheonyuRequestLimitBounds: { maxConcurrent: { min: 1, max: 5 }, minStartIntervalMs: { min: 250, max: 30000 } },
+      }),
+      saveCheonyuRequestLimits: async limits => {
+        window.fixtureCheonyuRequestLimits = limits;
+        return limits;
+      },
       getState: async () => state(),
       getCredentialProfiles: async () => ({ proxies: [
         { id: "decodo", name: "Decodo 테스트", server: "http://gate.decodo.com:7000" },
@@ -174,19 +212,19 @@ test("new collection UI shares execution status, cancellation and repeat schedul
       getUploadApiSettings: async () => ({ uploadApiUrl: "https://fixture.invalid/", isDefault: true }),
       getCollectionUploadLogs: async () => ({ items: [], page: 1, totalPages: 1, totalCount: 0 }),
       onStateChanged: listener => { window.fixtureStateListener = listener; return () => {}; },
+      openResultDirectory: async id => { window.fixtureOpenedRunId = id; return { opened: true }; },
       start: async input => startRun(input),
       startBatch: async inputs => {
         window.fixtureBatches.push(inputs);
         if (inputs[0].collectionKind === "changes") {
-          const soldOut = inputs[0].changeType === "soldOut";
           const run = { id: `fixture-batch-${window.fixtureBatches.length}`, status: "running", startedAtMs: Date.now(),
             request: { mall: inputs[0].mall, collectionKind: "changes", changeType: inputs[0].changeType,
               workerAccounts: inputs.map(input => input.accountName) },
             progress: {
-              pageRange: { pageStart: 1, pageEnd: soldOut ? 30 : 4, collectedPageCount: 1 },
+              pageRange: { pageStart: 1, pageEnd: 4, collectedPageCount: 1 },
               workers: inputs.map((_, index) => ({ index, status: "running",
-                pageStart: soldOut ? index * 10 + 1 : index + 1, pageEnd: soldOut ? (index + 1) * 10 : index + 1,
-                currentPage: soldOut ? index * 10 + 1 : index + 1, completedPageCount: index === 0 ? 1 : 0 })),
+                pageStart: index + 1, pageEnd: index + 1,
+                currentPage: index + 1, completedPageCount: index === 0 ? 1 : 0 })),
             }, files: {} };
           window.fixtureRuns.unshift(run);
           return [run];
@@ -199,6 +237,20 @@ test("new collection UI shares execution status, cancellation and repeat schedul
   await page.goto(origin);
   await page.waitForFunction(() => document.querySelector("#appBadge").textContent.includes("fixture") || document.querySelector("#appBadge").textContent.includes("실패"));
   assert.match(await page.locator("#appBadge").innerText(), /fixture/, await page.locator("#errorMessage").innerText());
+  await page.locator('[data-view="settings"]').click();
+  const concurrency = page.locator("#cheonyuListConcurrency");
+  const startInterval = page.locator("#cheonyuListStartIntervalMs");
+  const saveLimits = page.locator("#saveCheonyuRequestLimitsButton");
+  assert.equal(await concurrency.inputValue(), "2");
+  assert.equal(await startInterval.inputValue(), "2000");
+  await concurrency.fill("0");
+  await saveLimits.click();
+  assert.equal(await page.evaluate(() => window.fixtureCheonyuRequestLimits), undefined);
+  await concurrency.fill("1");
+  await startInterval.fill("4000");
+  await saveLimits.click();
+  await page.locator("#cheonyuRequestLimitsStatus").getByText("천유 목록 조회 한도를 저장했습니다.").waitFor();
+  assert.deepEqual(await page.evaluate(() => window.fixtureCheonyuRequestLimits), { maxConcurrent: 1, minStartIntervalMs: 4000 });
   await page.locator('[data-view="test"]').click();
   const browserTest = page.getByRole("region", { name: "브라우저 테스트", exact: true });
   assert.equal(await browserTest.getByRole("button").count(), 2);
@@ -226,9 +278,114 @@ test("new collection UI shares execution status, cancellation and repeat schedul
   assert.match(await page.locator("#browserTestStatus").innerText(), /<img src=x onerror=alert\(1\)> 실행 실패/);
   assert.equal(await page.locator("#browserTestStatus img").count(), 0);
   assert.equal(await page.locator("#browserTestChrome").isEnabled(), true);
+  const oliveYoungMenu = page.getByRole("link", { name: "새 수집(올리브영)", exact: true });
+  await oliveYoungMenu.click();
+  const oliveYoung = page.locator("#oliveYoungCollectionView");
+  assert.equal(await oliveYoung.isVisible(), true);
+  assert.equal(await oliveYoung.getByRole("heading", { name: "새 수집(올리브영)" }).isVisible(), true);
+  const oliveYoungScope = oliveYoung.getByRole("combobox", { name: "수집 범위" });
+  const oliveYoungLimit = oliveYoung.getByRole("combobox", { name: "랭킹 수집 개수" });
+  const oliveYoungBrowserMode = oliveYoung.getByRole("combobox", { name: "수집 브라우저 표시" });
+  const oliveYoungOpenAi = oliveYoung.getByRole("combobox", { name: "OpenAI 번역 API 키(선택)" });
+  const oliveYoungDelay = oliveYoung.getByRole("spinbutton", { name: "상품 간 대기 시간(ms)" });
+  assert.equal(await oliveYoungDelay.inputValue(), "1000");
+  assert.deepEqual(await oliveYoungScope.locator("option").evaluateAll(options =>
+    options.map(({ label, disabled }) => [label, disabled])), [
+    ["랭킹", false], ["오특", true], ["테마", true],
+  ]);
+  assert.equal(await oliveYoungScope.inputValue(), "ranking");
+  assert.deepEqual(await oliveYoungLimit.locator("option").allTextContents(), ["1개", "10개", "50개", "100개"]);
+  assert.equal(await oliveYoungLimit.inputValue(), "100");
+  assert.deepEqual(await oliveYoungBrowserMode.locator("option").allTextContents(), [
+    "표시 · 이미지 로드", "표시 · 이미지 차단", "숨김 · 이미지 차단",
+  ]);
+  assert.equal(await oliveYoungBrowserMode.inputValue(), "headed");
+  assert.deepEqual(await oliveYoungOpenAi.locator("option").allTextContents(), ["한국어 원문 수집", "선택 번역"]);
+  assert.equal(await oliveYoungOpenAi.inputValue(), "");
+  const oliveYoungSubmit = page.locator("#oliveYoungSubmit");
+  const oliveYoungCancel = page.locator("#oliveYoungCancel");
+  const oliveYoungStatus = page.locator("#oliveYoungStatus");
+  const oliveYoungResult = oliveYoung.getByRole("textbox", { name: "수집 결과 파일" });
+  const oliveYoungFilePath = String.raw`C:\results\oliveyoung\run\result.json`;
+  assert.equal(await oliveYoungSubmit.innerText(), "수집 시작");
+  await oliveYoungSubmit.click();
+  assert.equal(await page.locator("#oliveYoungProxy:invalid").count(), 1);
+  assert.equal(await page.evaluate(() => window.fixtureOliveYoungInputs.length), 0);
+  await page.locator("#oliveYoungProxy").selectOption("dataimpulse");
+  await oliveYoungBrowserMode.selectOption("headed-no-images");
+  await oliveYoungOpenAi.selectOption("ai");
+  await oliveYoungLimit.selectOption("10");
+  await oliveYoungDelay.fill("250");
+  await oliveYoungSubmit.click();
+  assert.deepEqual(await page.evaluate(() => window.fixtureOliveYoungInputs.at(-1)), {
+    proxyProfileId: "dataimpulse", openAiProfileId: "ai", browserMode: "headed-no-images", scope: "ranking", limit: 10, requestDelayMs: 250,
+  });
+  assert.equal(await oliveYoungResult.isVisible(), false);
+  await page.evaluate(filePath => window.fixtureOliveYoungProgress({ stage: "detail", total: 3, processed: 2, collected: 1, filePath }), oliveYoungFilePath);
+  assert.match(await oliveYoungStatus.innerText(), /2\/3.*1개 저장/);
+  await page.evaluate(() => window.fixtureOliveYoungProgress({ stage: "translation", total: 3, processed: 2, collected: 1 }));
+  assert.match(await oliveYoungStatus.innerText(), /번역 중.*3\/3.*1개 저장/);
+  assert.equal(await oliveYoungResult.inputValue(), oliveYoungFilePath);
+  assert.equal(await oliveYoungSubmit.isDisabled(), true);
+  assert.equal(await oliveYoungScope.isDisabled(), true);
+  assert.equal(await oliveYoungLimit.isDisabled(), true);
+  assert.equal(await oliveYoungBrowserMode.isDisabled(), true);
+  assert.equal(await oliveYoungOpenAi.isDisabled(), true);
+  assert.equal(await oliveYoungDelay.isDisabled(), true);
+  await page.evaluate(filePath => {
+    const progress = { stage: "retry", total: 3, processed: 1, collected: 1, retryCount: 1,
+      message: "현재 상품을 새 브라우저에서 재시도합니다.", filePath };
+    window.fixtureOliveYoungProgress(progress);
+    window.fixtureRuns.unshift({ id: "fixture-oliveyoung", status: "running", startedAtMs: Date.now(),
+      request: { mall: "oliveyoung", limit: 10, requestDelayMs: 250, browserMode: "headed-no-images",
+        proxyProfileName: "DataImpulse 테스트" }, progress,
+      outputDirectory: "C:\\results\\oliveyoung\\run", files: { oliveYoungResult: { available: true, label: "상품 JSON" } } });
+    window.fixtureStateListener({ runs: window.fixtureRuns, activeRunCount: 1, cart: {}, shipping: {} });
+  }, oliveYoungFilePath);
+  assert.match(await oliveYoungStatus.innerText(), /새 브라우저에서 재시도/);
+  await page.locator('[data-view="runs"]').click();
+  const oliveYoungCard = page.locator('.run-card[data-run-id="fixture-oliveyoung"]');
+  assert.match(await oliveYoungCard.innerText(), /올리브영 · 랭킹 수집 · 상위 10개/);
+  assert.match(await oliveYoungCard.innerText(), /상품 진행\s*1 \/ 3/);
+  assert.match(await oliveYoungCard.innerText(), /브라우저 재시도\s*1/);
+  assert.match(await oliveYoungCard.innerText(), /상품 간 대기\s*250ms/);
+  assert.match(await oliveYoungCard.innerText(), /수집 프록시\s*DataImpulse 테스트/);
+  assert.match(await oliveYoungCard.innerText(), /수집 브라우저\s*표시 · 이미지 차단/);
+  assert.equal(await oliveYoungCard.getByRole("button", { name: "상품 JSON 저장" }).isVisible(), true);
+  await oliveYoungCard.getByRole("button", { name: "결과 폴더 열기" }).click();
+  assert.equal(await page.evaluate(() => window.fixtureOpenedRunId), "fixture-oliveyoung");
+  await oliveYoungCard.getByRole("button", { name: "이 실행 취소" }).click();
+  assert.match(await oliveYoungCard.innerText(), /취소됨/);
+  await page.evaluate(() => {
+    window.fixtureRuns.shift();
+    window.fixtureStateListener({ runs: window.fixtureRuns, activeRunCount: 0, cart: {}, shipping: {} });
+  });
+  await oliveYoungMenu.click();
+  await page.evaluate(filePath => window.fixtureOliveYoungRun.resolve({ total: 3, collected: 2, failed: 1, filePath,
+    translationFailed: 1, translationError: "번역 서비스에 연결할 수 없습니다." }), oliveYoungFilePath);
+  assert.match(await oliveYoungStatus.innerText(), /랭킹 상품 2개를 수집.*10개 중 3개.*수집 실패 1개/);
+  assert.match(await oliveYoungStatus.innerText(), /번역에 실패한 1개는 한국어 원문으로 저장.*번역 서비스에 연결할 수 없습니다/);
+  assert.equal(await oliveYoungResult.inputValue(), oliveYoungFilePath);
+  assert.equal(await page.evaluate(() => window.fixtureOliveYoungProgress), null);
+  await oliveYoungBrowserMode.selectOption("headless");
+  await oliveYoungOpenAi.selectOption("");
+  await oliveYoungLimit.selectOption("1");
+  await oliveYoungSubmit.click();
+  assert.equal(await page.evaluate(() => window.fixtureOliveYoungInputs.at(-1).limit), 1);
+  assert.equal(await page.evaluate(() => window.fixtureOliveYoungInputs.at(-1).browserMode), "headless");
+  assert.equal(await page.evaluate(() => window.fixtureOliveYoungInputs.at(-1).openAiProfileId), "");
+  assert.equal(await oliveYoungResult.isVisible(), false);
+  await page.evaluate(filePath => window.fixtureOliveYoungProgress({ stage: "detail", total: 3, processed: 1, collected: 1, filePath }), oliveYoungFilePath);
+  await oliveYoungCancel.click();
+  assert.match(await oliveYoungStatus.innerText(), /수집이 취소되었습니다/);
+  assert.equal(await oliveYoungResult.inputValue(), oliveYoungFilePath);
+  assert.equal(await oliveYoungSubmit.isEnabled(), true);
+  assert.equal(await oliveYoungCancel.isDisabled(), true);
+  assert.equal(await oliveYoungDelay.isEnabled(), true);
   const menu = page.locator('[data-view="lifecycle-collection"]');
-  assert.match(await menu.innerText(), /새 수집\(신규\)/);
+  assert.match(await menu.innerText(), /새 수집\(천유\)/);
   await menu.click();
+  assert.equal(await oliveYoung.isVisible(), false);
   assert.equal(await page.locator("#lifecycleCollectionView").isVisible(), true);
   assert.deepEqual(await page.locator("#lifecycleKind option").allTextContents(), ["재고 파악", "새 제품 수집", "상품 변동 확인"]);
   assert.deepEqual(await page.locator("#lifecycleChange option").allTextContents(), ["품절", "재입고 (최근 30일)", "재입고 (최근 90일)"]);
@@ -280,6 +437,8 @@ test("new collection UI shares execution status, cancellation and repeat schedul
     run.progress = { stage: "completed", message: "완료" };
     run.summary = {
       optionTargetCount: 3,
+      resumedTranslationCount: 2,
+      deferredTranslationCount: 1,
       optionPendingCount: 3,
       optionReviewCount: 2,
       optionReviewItems: [{
@@ -312,6 +471,8 @@ test("new collection UI shares execution status, cancellation and repeat schedul
     window.fixtureStateListener({ runs: window.fixtureRuns, activeRunCount: 0, shipping: {}, cart: {} });
   });
   const completedCard = page.locator('.run-card[data-run-id="fixture-2"]');
+  assert.equal(await completedCard.locator(".metric-card").filter({ hasText: "저장 원문 번역 완료" }).locator("strong").innerText(), "2");
+  assert.equal(await completedCard.locator(".metric-card").filter({ hasText: "원문 변경으로 번역 보류" }).locator("strong").innerText(), "1");
   assert.match(await completedCard.locator(".status-badge").innerText(), /옵션 검토 필요/);
   assert.match(await completedCard.locator(".status-message").innerText(), /상품 2개는 등록을 보류/);
   const review = completedCard.locator(".run-option-review");
@@ -432,7 +593,7 @@ test("new collection UI shares execution status, cancellation and repeat schedul
   }
   await page.evaluate(() => {
     const run = window.fixtureRuns[0];
-    run.retryHistory = [{ attempt: 1, accountName: "실패한 계정", error: "HTTP 429", outputDirectory: "fixture-saved-results" }];
+    run.retryHistory = [{ attempt: 1, accountName: "실패한 계정", error: "로그인 시간 초과", outputDirectory: "fixture-saved-results" }];
     run.request.accountName = "교체된 계정";
     run.progress = { stage: "account-wait", message: "재시도할 계정이 사용 중입니다.", surplusExcludedProductCount: 11 };
     window.fixtureStateListener({ runs: window.fixtureRuns, activeRunCount: 4, shipping: {}, cart: {} });
@@ -440,7 +601,14 @@ test("new collection UI shares execution status, cancellation and repeat schedul
   const retryCard = runningCards.filter({ hasText: "교체된 계정" });
   const retryHistory = retryCard.locator("details").filter({ hasText: "계정 재시도 이력" });
   await retryHistory.locator("summary").click();
-  assert.match(await retryHistory.innerText(), /실패한 계정.*HTTP 429.*fixture-saved-results/);
+  assert.match(await retryHistory.innerText(), /실패한 계정.*로그인 시간 초과.*fixture-saved-results/);
+  const elapsed = retryCard.locator("[data-started-at-ms] strong");
+  const previousTime = await elapsed.innerText();
+  await page.waitForFunction(time => document.activeElement.closest(".run-card")
+    ?.querySelector("[data-started-at-ms] strong").textContent !== time, previousTime);
+  assert.equal(await retryHistory.evaluate(node => node.open && node.firstElementChild === document.activeElement), true);
+  await page.evaluate(() => window.fixtureStateListener({ runs: window.fixtureRuns, activeRunCount: 4, shipping: {}, cart: {} }));
+  assert.equal(await retryHistory.evaluate(node => node.open && node.firstElementChild === document.activeElement), true);
   assert.match(await retryCard.locator("h3").innerText(), /1,501~2,000위/);
   const exclusionMetric = card => card.locator(".metric-card").filter({ hasText: "재고 여유로 제외한 상품 수" }).locator("strong");
   assert.equal(await exclusionMetric(retryCard).innerText(), "11");
@@ -472,23 +640,69 @@ test("new collection UI shares execution status, cancellation and repeat schedul
 
   await page.locator("#lifecycleKind").selectOption("changes");
   assert.equal(await page.locator("#lifecycleAccount").isVisible(), false);
-  assert.equal(await page.locator("#lifecycleAccountsField").isVisible(), true);
+  assert.equal(await page.locator("#lifecycleAccountsField").isVisible(), false);
   assert.equal(await page.locator("#lifecycleChangeField").isVisible(), true);
   assert.equal(await page.locator("#lifecycleBestField").isVisible(), false);
   assert.equal(await page.locator("#lifecycleProductLimit").isDisabled(), true);
   assert.equal(await page.locator("#lifecycleProductLimit").isVisible(), false);
   assert.equal(await page.locator("#lifecycleOpenAi").isDisabled(), true);
+  assert.match(await page.locator("#lifecycleKindHelp").innerText(), /로그인 없이/);
+  assert.match(await page.locator("#lifecycleScope").innerText(), /탭 5개 · 10페이지씩 자동 배정/);
+  await page.locator("#lifecycleProxy").selectOption("");
+  await page.locator("#lifecycleSubmit").click();
+  assert.equal(await page.locator("#lifecycleProxy").evaluate(select => select.validity.valueMissing), true);
+  assert.equal(await page.evaluate(() => window.fixtureInputs.some(input => input.changeType === "soldOut")), false);
+  await page.locator("#lifecycleProxy").selectOption("dataimpulse");
+  await page.locator("#lifecycleRunMode").selectOption("repeat");
+  await page.locator("#lifecycleRepeatDays").fill("2");
+  await page.locator("#lifecycleSubmit").click();
+  await page.locator("#runsView.active").waitFor();
+  const soldOutInput = await page.evaluate(() => window.fixtureInputs.at(-1));
+  assert.equal(soldOutInput.collectionKind, "changes");
+  assert.equal(soldOutInput.changeType, "soldOut");
+  assert.equal(soldOutInput.proxyProfileId, "dataimpulse");
+  for (const field of ["accountId", "accountPw", "localCredentialId", "retryAccounts"]) {
+    assert.equal(Object.hasOwn(soldOutInput, field), false);
+  }
+  assert.match(await runningCards.locator("h3").innerText(), /상품 변동 확인 · 품절 · 비로그인/);
+  const tabs = runningCards.getByRole("list", { name: "탭별 페이지 진행 상황" });
+  assert.equal(await tabs.getByRole("listitem").count(), 5);
+  assert.match(await tabs.getByRole("listitem").first().innerText(), /탭 1 · 1~10페이지 배정 · 현재 1페이지 · 실행 중 · 1페이지 완료/);
+  assert.match(await tabs.getByRole("listitem").last().innerText(), /탭 5 · 41~50페이지 배정/);
+  assert.equal(await runningCards.getByRole("progressbar").evaluate(bar => bar.value), 5);
+  const soldOutMetric = runningCards.locator(".metric-card").filter({ hasText: "전체 완료 페이지" });
+  assert.equal(await soldOutMetric.locator("strong").innerText(), "3 / 60");
+  await page.evaluate(() => {
+    const progress = window.fixtureRuns[0].progress;
+    Object.assign(progress.workers[0], { pageStart: 51, pageEnd: 60, currentPage: 51, completedPageCount: 10 });
+    progress.pageRange.collectedPageCount = 12;
+    window.fixtureStateListener({ runs: window.fixtureRuns, activeRunCount: 1, shipping: {}, cart: {} });
+  });
+  assert.match(await tabs.getByRole("listitem").first().innerText(), /탭 1 · 51~60페이지 배정 · 현재 51페이지 · 실행 중 · 10페이지 완료/);
+  assert.equal(await soldOutMetric.locator("strong").innerText(), "12 / 60");
+  await page.evaluate(() => {
+    const run = window.fixtureRuns[0];
+    run.status = "completed";
+    run.finishedAtMs = Date.now();
+    window.fixtureStateListener({ runs: window.fixtureRuns, activeRunCount: 0, shipping: {}, cart: {} });
+  });
+  await page.evaluate(() => window.fixtureTriggerRepeat());
+  assert.deepEqual(await page.evaluate(() => window.fixtureInputs.at(-1)), { ...soldOutInput, pageOrder: "forward" });
+  assert.equal(await page.evaluate(() => window.fixtureBatches.length), 1);
+  await runningCards.getByRole("button", { name: "이 실행 취소" }).click();
+  await menu.click();
+  await page.locator("#lifecycleRunMode").selectOption("once");
+
+  await page.locator("#lifecycleChange").selectOption("restock30");
+  assert.equal(await page.locator("#lifecycleAccountsField").isVisible(), true);
   await page.locator("#lifecycleSubmit").click();
   assert.match(await page.locator("#lifecycleMessage").innerText(), /계정을 한 개 이상 선택/);
   for (const id of ["member-b", "member"]) await page.locator(`#lifecycleAccounts input[value="${id}"]`).check();
-  for (const [changeType, label] of [["soldOut", "품절"], ["restock30", "재입고 30일"], ["restock90", "재입고 90일"]]) {
+  for (const [changeType, label] of [["restock30", "재입고 30일"], ["restock90", "재입고 90일"]]) {
     await page.locator("#lifecycleChange").selectOption(changeType);
     assert.equal(await page.locator("#lifecycleSubmit").isEnabled(), true);
-    if (changeType === "soldOut") assert.match(await page.locator("#lifecycleScope").innerText(), /10페이지씩 자동 배정/);
-    else {
-      assert.match(await page.locator("#lifecycleScope").innerText(), /1페이지씩 자동 배정/);
-      assert.match(await page.locator("#lifecycleAccountsHelp").innerText(), /기준 계정은 테스트 계정 B/);
-    }
+    assert.match(await page.locator("#lifecycleScope").innerText(), /1페이지씩 자동 배정/);
+    assert.match(await page.locator("#lifecycleAccountsHelp").innerText(), /기준 계정은 테스트 계정 B/);
     if (changeType === "restock90") {
       await page.screenshot({ path: path.resolve(__dirname, "../out/product-changes-ui.png"), fullPage: true, animations: "disabled" });
       assert.match(await page.locator("#lifecycleScope").innerText(), /최근 90일/);
@@ -511,22 +725,28 @@ test("new collection UI shares execution status, cancellation and repeat schedul
     assert.equal(await runningCards.count(), 1);
     assert.match(await runningCards.locator("h3").innerText(), new RegExp(`상품 변동 확인 · ${label} · 2개 계정`));
     const worker = runningCards.locator(".run-workers li").first();
-    assert.match(await worker.innerText(), changeType === "soldOut"
-      ? /테스트 계정 B · 1~10페이지 배정 · 현재 1페이지 · 실행 중 · 1페이지 완료/
-      : /테스트 계정 B · 1페이지 배정 · 실행 중 · 1페이지 완료/);
+    assert.match(await worker.innerText(), /테스트 계정 B · 1페이지 배정 · 실행 중 · 1페이지 완료/);
     const overall = runningCards.locator(".metric-card").filter({ hasText: "전체 완료 페이지" });
-    assert.equal(await overall.locator("strong").innerText(), changeType === "soldOut" ? "1 / 30" : "1 / 4");
-    if (changeType === "soldOut") {
+    assert.equal(await overall.locator("strong").innerText(), "1 / 4");
+    if (changeType === "restock30") {
       const failedCardId = await runningCards.getAttribute("data-run-id");
       await page.evaluate(() => {
         const run = window.fixtureRuns[0];
+        run.status = "canceling";
+        window.fixtureStateListener({ runs: window.fixtureRuns, activeRunCount: 1, shipping: {}, cart: {} });
+      });
+      const failedCard = page.locator(`.run-card[data-run-id="${failedCardId}"]`);
+      assert.equal(await failedCard.getByRole("button", { name: "취소 중" }).isDisabled(), true);
+      await page.evaluate(() => {
+        const run = window.fixtureRuns[0];
         run.status = "failed";
+        run.error = "목록을 확인하지 못했습니다.";
         run.progress.workers = [{ index: 0, status: "failed", completedPageCount: 1 }];
         window.fixtureStateListener({ runs: window.fixtureRuns, activeRunCount: 0, shipping: {}, cart: {} });
       });
-      const failedCard = page.locator(`.run-card[data-run-id="${failedCardId}"]`);
+      assert.match(await failedCard.locator(".error-message").innerText(), /실패 원인.*목록을 확인하지 못했습니다/);
       assert.match(await failedCard.locator(".run-workers li").nth(1).innerText(), /테스트 계정 · 취소됨 · 0페이지 완료/);
-      assert.equal(await failedCard.locator(".metric-card").filter({ hasText: "전체 완료 페이지" }).locator("strong").innerText(), "1 / 30");
+      assert.equal(await failedCard.locator(".metric-card").filter({ hasText: "전체 완료 페이지" }).locator("strong").innerText(), "1 / 4");
       await menu.click();
       continue;
     }
@@ -540,13 +760,13 @@ test("new collection UI shares execution status, cancellation and repeat schedul
       assert.equal(await page.getByRole("button", { name: "반복 예약 중지" }).count(), 1);
       await page.evaluate(() => window.fixtureTriggerRepeat());
       assert.deepEqual(await page.evaluate(() => window.fixtureBatches.at(-1)), inputs);
-      assert.equal(await page.evaluate(() => window.fixtureBatches.length), 5);
+      assert.equal(await page.evaluate(() => window.fixtureBatches.length), 4);
       assert.equal(await runningCards.count(), 1);
     }
     await page.getByRole("button", { name: "이 실행 취소" }).click();
     await menu.click();
   }
-  assert.equal(await page.evaluate(() => window.fixtureInputs.length), 9);
+  assert.equal(await page.evaluate(() => window.fixtureInputs.length), 11);
   assert.deepEqual(errors, []);
   await page.locator('[data-view="settings"]').click();
   await page.locator("#openProxyManagerButton").click();
@@ -568,5 +788,25 @@ test("new collection UI shares execution status, cancellation and repeat schedul
   await menu.click();
   await page.locator("#lifecycleProxy").selectOption("registered-dataimpulse");
   assert.equal(await page.locator("#lifecycleProxy").inputValue(), "registered-dataimpulse");
+  await oliveYoungMenu.click();
+  assert.equal(await page.locator("#oliveYoungProxy").inputValue(), "dataimpulse");
+  await page.locator("#oliveYoungProxy").selectOption("registered-dataimpulse");
+  await page.locator('[data-view="runs"]').click();
+  await page.evaluate(() => {
+    const run = {
+      id: "fixture-partial", status: "failed", error: "상품 2개의 팝업 재고를 확인하지 못했습니다.",
+      request: { mall: "cheonyu", collectionKind: "inventory", inventoryBest: "attention", accountName: "테스트 계정",
+        proxyEnabled: true, proxyProfileName: "DataImpulse 테스트" },
+      progress: { currentPage: 2, pageRange: { pageStart: 1, pageEnd: 4 }, collectedProductCount: 45, targetProductCount: 40,
+        inventoryRowCount: 53, soldOutProductCount: 3, elapsedText: "1m 12s",
+        savedCheckpoint: { phase: "general", pageStart: 1, pageEnd: 4, savedThroughPage: 1, savedPages: [1],
+          partialPage: 2, missingProductIds: ["73001", "73002"] } },
+      outputDirectory: "fixture-output",
+    };
+    window.fixtureStateListener({ runs: [run], activeRunCount: 0, cart: {}, shipping: {} });
+  });
+  const partialCard = page.locator('.run-card[data-run-id="fixture-partial"]');
+  assert.match(await partialCard.locator(".run-checkpoint").innerText(), /저장 완료 1페이지.*2페이지 부분 저장.*73001, 73002/);
+  assert.equal(await partialCard.getByText("상세 수집 진행 수", { exact: true }).count(), 0);
   assert.deepEqual(errors, []);
 });

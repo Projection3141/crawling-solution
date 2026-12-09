@@ -1,5 +1,5 @@
 // translate/translate.js
-// 목적: 상품명과 옵션명을 OpenAI로 일본어·영어 번역하고 기존 번역 아카이브를 재사용·갱신한다.
+// 목적: 상품 텍스트를 OpenAI로 번역하고 기존 번역 아카이브를 재사용·갱신한다.
 
 const fs = require("node:fs/promises");
 const path = require("node:path");
@@ -10,6 +10,13 @@ const { DEFAULT_OPENAI_MODEL } = require("../src/config");
 const { sleep } = require("../src/utils/common");
 const { getProductSourceMall } = require("../src/utils/product-schema");
 const {
+  listTranslationRules,
+  matchesTranslationRule,
+  selectTranslationRules,
+  TRANSLATION_LANGUAGES,
+  RULE_PROMPT_INSTRUCTIONS,
+} = require("./rules");
+const {
   ARCHIVE_PATH,
   archiveToTranslationItems,
   readProductArchive,
@@ -17,6 +24,7 @@ const {
 } = require("../src/utils/product-archive");
 
 const BATCH_SIZE = 100;
+const DESCRIPTION_BATCH_SIZE = 10;
 const PARALLEL_REQUESTS = 10;
 const MAX_RETRIES = 3;
 
@@ -39,12 +47,12 @@ function resolveOpenAiOptions(openAi) {
 }
 
 /** 현재 번역 실행에서만 사용할 OpenAI 클라이언트를 생성한다. */
-function createOpenAIClient(apiKey) {
+function createOpenAIClient(apiKey, options) {
   if (!apiKey) {
     throw new Error("OpenAI API 키가 없습니다. 화면에서 등록한 API 키를 선택하세요.");
   }
 
-  return new OpenAI({ apiKey });
+  return new OpenAI({ apiKey, ...options });
 }
 
 const TranslationOption = z.object({
@@ -53,15 +61,36 @@ const TranslationOption = z.object({
   en: z.string(),
 });
 
+const TranslationSpec = z.object({
+  index: z.number().int(),
+  labelJa: z.string(),
+  valueJa: z.string(),
+  labelEn: z.string(),
+  valueEn: z.string(),
+});
+
 const TranslationProduct = z.object({
   key: z.string(),
   nameJa: z.string(),
   nameEn: z.string(),
+  descriptionJa: z.string(),
+  descriptionEn: z.string(),
   options: z.array(TranslationOption),
+  specs: z.array(TranslationSpec),
 });
 
 const TranslationBatchResult = z.object({
   items: z.array(TranslationProduct),
+});
+
+const ProductTextBatchResult = z.object({
+  items: z.array(z.object({
+    key: z.string(),
+    name: z.string(),
+    description: z.string(),
+    options: z.array(z.object({ index: z.number().int(), name: z.string() })),
+    specs: z.array(z.object({ index: z.number().int(), label: z.string(), value: z.string() })),
+  })),
 });
 
 /** 배열을 지정한 크기로 나눈다. */
@@ -78,6 +107,22 @@ function chunk(items, size) {
 /** 문자열을 공백 제거된 값으로 변환한다. */
 function normalizeText(value) {
   return String(value || "").replace(/\s+/g, " ").trim();
+}
+
+function normalizeDescription(value) {
+  return typeof value === "string" ? value.trim() : "";
+}
+
+function localizedSpecSources(rows) {
+  return (Array.isArray(rows) ? rows : []).flatMap(row => {
+    const labelKo = normalizeDescription(row?.labelKo);
+    const valueKo = normalizeDescription(row?.valueKo);
+    return labelKo || valueKo ? [{
+      labelKo, valueKo,
+      labelJa: normalizeDescription(row.labelJa), valueJa: normalizeDescription(row.valueJa),
+      labelEn: normalizeDescription(row.labelEn), valueEn: normalizeDescription(row.valueEn),
+    }] : [];
+  });
 }
 
 /** 취소 요청이 있으면 번역 작업을 중단한다. */
@@ -154,7 +199,7 @@ function groupInventoryItems(inventoryItems) {
   }
 
   /** 상품을 생성하거나 기존 상품을 가져온다. */
-  function getOrCreateProduct(productId, productName, index) {
+  function getOrCreateProduct(productId, productName, descriptionKo, specs, index) {
     if (!productId) {
       throw new Error(`${index + 1}번째 상품의 productId 또는 id가 비어 있습니다.`);
     }
@@ -167,6 +212,8 @@ function groupInventoryItems(inventoryItems) {
       productMap.set(productId, {
         id: productId,
         nameKo: productName,
+        descriptionKo,
+        specs,
         options: new Map(),
       });
     }
@@ -180,6 +227,8 @@ function groupInventoryItems(inventoryItems) {
       );
     }
 
+    product.descriptionKo ||= descriptionKo;
+    if (!product.specs.length) product.specs = specs;
     return product;
   }
 
@@ -250,6 +299,8 @@ function groupInventoryItems(inventoryItems) {
     const product = getOrCreateProduct(
       productId,
       normalizedName,
+      normalizeDescription(item?.descriptionKo),
+      localizedSpecSources(item?.specs),
       index,
     );
 
@@ -292,13 +343,15 @@ function groupInventoryItems(inventoryItems) {
     products: Array.from(productMap.values()).map((product) => ({
       id: product.id,
       nameKo: product.nameKo,
+      descriptionKo: product.descriptionKo,
+      specs: product.specs,
       options: Array.from(product.options.values()),
     })),
     skippedOptions,
   };
 }
 
-/** 통합 archive에서 번역에 필요한 상품명·옵션명만 읽는다. */
+/** 통합 archive에서 번역에 필요한 상품 원문과 이전 번역을 읽는다. */
 async function readArchive(sourceMall = "") {
   const archive = await readProductArchive();
 
@@ -313,6 +366,7 @@ function mergeDetailProductsWithArchive(
   products,
   archive,
   collectionMode,
+  expectedTranslationSources,
 ) {
   if (collectionMode !== "detail") {
     return products;
@@ -323,6 +377,8 @@ function mergeDetailProductsWithArchive(
   );
 
   return products.map((product) => {
+    // 복구 행에는 원문을 읽은 시점의 전체 옵션이 이미 들어 있다.
+    if (expectedTranslationSources?.has(product.id)) return product;
     const archiveItem = archiveMap.get(product.id);
     const optionMap = new Map(
       (product.options || []).map((option) => [option.id, option]),
@@ -347,6 +403,7 @@ function mergeDetailProductsWithArchive(
       nameKo:
         normalizeText(product.nameKo) ||
         normalizeText(archiveItem?.nameKo),
+      descriptionKo: product.descriptionKo || normalizeDescription(archiveItem?.descriptionKo),
       options: Array.from(optionMap.values()),
     };
   });
@@ -431,11 +488,35 @@ function hasValidOptionTranslation(
   return true;
 }
 
+function hasTranslationRule(rules, language, text) {
+  return rules.some(rule => rule.targetLanguage === language && matchesTranslationRule(rule, text));
+}
+
+function createSpecTranslationTasks(specs, archivedSpecs, rules) {
+  if (!specs.length || !rules.length) return [];
+  const sourceKey = ({ labelKo, valueKo }) => JSON.stringify([labelKo, valueKo]);
+  const cache = new Map(localizedSpecSources(archivedSpecs).map(spec => [sourceKey(spec), spec]));
+  return specs.flatMap((spec, index) => {
+    const { labelKo, valueKo } = spec;
+    const archived = cache.get(sourceKey(spec));
+    const needsTranslation = (language, text, field) =>
+      (!archived?.[field] || archived[field] === spec[field]) && hasTranslationRule(rules, language, text);
+    const translateLabelJa = needsTranslation("ja", labelKo, "labelJa");
+    const translateValueJa = needsTranslation("ja", valueKo, "valueJa");
+    const translateLabelEn = needsTranslation("en", labelKo, "labelEn");
+    const translateValueEn = needsTranslation("en", valueKo, "valueEn");
+    return translateLabelJa || translateValueJa || translateLabelEn || translateValueEn
+      ? [{ index, labelKo, valueKo, translateLabelJa, translateValueJa, translateLabelEn, translateValueEn }]
+      : [];
+  });
+}
+
 /** 아카이브를 확인해 실제 API 번역이 필요한 항목만 생성한다. */
 function createTranslationTasks(
   products,
   archive,
   requirements,
+  rules,
 ) {
   const archiveMap = new Map(
     archive.map((item) => [normalizeText(item?.id), item]),
@@ -453,6 +534,11 @@ function createTranslationTasks(
     const translateNameEn =
       requirements.productEn &&
       (!sameProductName || normalizeText(archiveItem?.nameEn) === "");
+    const sameDescription = normalizeDescription(archiveItem?.descriptionKo) === product.descriptionKo;
+    const translateDescriptionJa = Boolean(product.descriptionKo) && requirements.productJa &&
+      (!sameDescription || !normalizeDescription(archiveItem?.descriptionJa));
+    const translateDescriptionEn = Boolean(product.descriptionKo) && requirements.productEn &&
+      (!sameDescription || !normalizeDescription(archiveItem?.descriptionEn));
     const archiveOptionMap = new Map(
       Array.isArray(archiveItem?.options)
         ? archiveItem.options.map((option) => [normalizeText(option?.id), option])
@@ -469,8 +555,8 @@ function createTranslationTasks(
         requirements.optionJa &&
         (!sameOptionName || normalizeText(archiveOption?.ja) === "");
       const translateEn =
-        requirements.optionEn &&
-        (!sameOptionName || normalizeText(archiveOption?.en) === "");
+        (!sameOptionName || normalizeText(archiveOption?.en) === "") &&
+        (requirements.optionEn || hasTranslationRule(rules, "en", option.ko));
 
       if (!translateJa && !translateEn) {
         continue;
@@ -483,10 +569,14 @@ function createTranslationTasks(
       });
     }
 
+    const specs = createSpecTranslationTasks(product.specs, archiveItem?.specs, rules);
     if (
       !translateNameJa &&
       !translateNameEn &&
-      missingOptions.length < 1
+      !translateDescriptionJa &&
+      !translateDescriptionEn &&
+      missingOptions.length < 1 &&
+      specs.length < 1
     ) {
       continue;
     }
@@ -499,30 +589,72 @@ function createTranslationTasks(
           : "",
       translateNameJa,
       translateNameEn,
+      descriptionKo: translateDescriptionJa || translateDescriptionEn ? product.descriptionKo : "",
+      translateDescriptionJa,
+      translateDescriptionEn,
       options: missingOptions,
+      specs,
     });
   }
 
   return tasks;
 }
 
+function readTranslatedSpecs(requested, output = [], productKey) {
+  const byIndex = new Map(output.map(spec => [spec.index, spec]));
+  if (output.length !== requested.length || byIndex.size !== requested.length) {
+    throw new Error(`상품 ${productKey}의 스펙 응답 수가 요청과 일치하지 않습니다.`);
+  }
+
+  return requested.map(spec => {
+    const outputRow = byIndex.get(spec.index);
+    const translated = { labelKo: spec.labelKo, valueKo: spec.valueKo };
+    for (const field of ["LabelJa", "ValueJa", "LabelEn", "ValueEn"]) {
+      if (!spec[`translate${field}`]) continue;
+      const key = field[0].toLowerCase() + field.slice(1);
+      const value = normalizeDescription(outputRow?.[key]);
+      if (!value) throw new Error(`상품 ${productKey}, 스펙 ${spec.index}의 ${key} 번역이 비어 있습니다.`);
+      translated[key] = value;
+    }
+    return translated;
+  });
+}
+
 /** 번역 배치 하나를 OpenAI에 요청한다. */
 async function requestTranslationBatch(
   batch,
   batchNumber,
-  { client, model, signal },
+  { client, model, signal, rules },
 ) {
   const requestItems = batch.map((item) => ({
     key: item.key,
     nameKo: item.nameKo,
     translateNameJa: item.translateNameJa,
     translateNameEn: item.translateNameEn,
+    descriptionKo: item.descriptionKo,
+    translateDescriptionJa: item.translateDescriptionJa,
+    translateDescriptionEn: item.translateDescriptionEn,
     options: item.options.map((option) => ({
       id: option.id,
       ko: option.ko,
       translateJa: option.translateJa,
       translateEn: option.translateEn,
     })),
+    specs: item.specs,
+    ...selectTranslationRules(rules, {
+      ja: [
+        item.translateNameJa && item.nameKo,
+        item.translateDescriptionJa && item.descriptionKo,
+        ...item.options.filter((option) => option.translateJa).map((option) => option.ko),
+        ...item.specs.flatMap(spec => [spec.translateLabelJa && spec.labelKo, spec.translateValueJa && spec.valueKo]),
+      ],
+      en: [
+        item.translateNameEn && item.nameKo,
+        item.translateDescriptionEn && item.descriptionKo,
+        ...item.options.filter((option) => option.translateEn).map((option) => option.ko),
+        ...item.specs.flatMap(spec => [spec.translateLabelEn && spec.labelKo, spec.translateValueEn && spec.valueKo]),
+      ],
+    }),
   }));
 
   for (let attempt = 1; attempt <= MAX_RETRIES; attempt += 1) {
@@ -540,12 +672,15 @@ async function requestTranslationBatch(
               "Each input item represents one product and all of its untranslated options.",
               "Translate nameKo into Japanese only when translateNameJa is true; otherwise return nameJa as an empty string.",
               "Translate nameKo into English only when translateNameEn is true; otherwise return nameEn as an empty string.",
+              "Translate descriptionKo into Japanese or English only when the corresponding translateDescriptionJa or translateDescriptionEn flag is true. Return an empty string for other description languages and preserve paragraph breaks.",
               "For each option, translate ko into Japanese only when translateJa is true and into English only when translateEn is true.",
               "Return an empty string for every option language whose translate flag is false.",
+              "For each supplied spec, translate labelKo and valueKo only for the corresponding translateLabelJa, translateValueJa, translateLabelEn, and translateValueEn flags. Return empty strings for the remaining spec fields and preserve the index exactly.",
               "Preserve key and every option id exactly.",
               "Preserve model numbers, dimensions, quantities, units, symbols, brand names, character names, and product codes.",
               "Do not omit, merge, reorder, summarize, or add products or options.",
-              "Return exactly one output item for every input item and exactly one option result for every supplied option.",
+              "Return exactly one output item for every input item and exactly one result for every supplied option and spec.",
+              RULE_PROMPT_INSTRUCTIONS,
             ].join(" "),
           },
           {
@@ -649,6 +784,14 @@ async function requestTranslationBatch(
           );
         }
 
+        if (item.translateDescriptionJa && !normalizeDescription(translatedItem.descriptionJa)) {
+          throw new Error(`배치 ${batchNumber}, 상품 ${item.key}의 일본어 상품 설명이 비어 있습니다.`);
+        }
+
+        if (item.translateDescriptionEn && !normalizeDescription(translatedItem.descriptionEn)) {
+          throw new Error(`배치 ${batchNumber}, 상품 ${item.key}의 영어 상품 설명이 비어 있습니다.`);
+        }
+
         const requestOptionMap = new Map(
           item.options.map((option) => [option.id, option]),
         );
@@ -677,7 +820,18 @@ async function requestTranslationBatch(
           }
         }
 
-        return translatedItem;
+        return {
+          key: translatedItem.key,
+          nameJa: item.translateNameJa ? translatedItem.nameJa : "",
+          nameEn: item.translateNameEn ? translatedItem.nameEn : "",
+          descriptionJa: item.translateDescriptionJa ? translatedItem.descriptionJa : "",
+          descriptionEn: item.translateDescriptionEn ? translatedItem.descriptionEn : "",
+          options: translatedItem.options.map(({ id, ja, en }) => {
+            const { translateJa, translateEn } = requestOptionMap.get(id);
+            return { id, ja: translateJa ? ja : "", en: translateEn ? en : "" };
+          }),
+          specs: readTranslatedSpecs(item.specs, translatedItem.specs, item.key),
+        };
       });
     } catch (error) {
       const canRetry = attempt < MAX_RETRIES && isRetryableError(error);
@@ -704,7 +858,7 @@ async function requestTranslationBatch(
 }
 
 /** 상품 단위 배치를 최대 10개씩 병렬 처리한다. */
-async function translateAllTasks(tasks, { signal, openAi } = {}) {
+async function translateAllTasks(tasks, { signal, openAi, client, rules } = {}) {
   throwIfAborted(signal);
 
   if (tasks.length < 1) {
@@ -712,17 +866,18 @@ async function translateAllTasks(tasks, { signal, openAi } = {}) {
     return [];
   }
 
-  const client = createOpenAIClient(openAi.apiKey);
+  client ??= createOpenAIClient(openAi.apiKey);
   const model = openAi.model;
 
-  const batches = chunk(tasks, BATCH_SIZE);
+  const batchSize = tasks.some((task) => task.descriptionKo || task.specs.length) ? DESCRIPTION_BATCH_SIZE : BATCH_SIZE;
+  const batches = chunk(tasks, batchSize);
   const waves = chunk(batches, PARALLEL_REQUESTS);
   const translatedItems = [];
   let completedProductCount = 0;
 
   console.log(`[시작] 신규 번역 상품 수: ${tasks.length}`);
   console.log(
-    `[설정] 요청당 상품 ${BATCH_SIZE}개, 동시 요청 ${PARALLEL_REQUESTS}개`,
+    `[설정] 요청당 상품 ${batchSize}개, 동시 요청 ${PARALLEL_REQUESTS}개`,
   );
 
   for (let waveIndex = 0; waveIndex < waves.length; waveIndex += 1) {
@@ -752,6 +907,7 @@ async function translateAllTasks(tasks, { signal, openAi } = {}) {
           client,
           model,
           signal,
+          rules,
         });
       }),
     );
@@ -793,6 +949,14 @@ function createCurrentResults(
       (sameProductName ? normalizeText(archiveItem?.nameJa) : "");
     const nameEn = normalizeText(translatedItem?.nameEn) ||
       (sameProductName ? normalizeText(archiveItem?.nameEn) : "");
+    const sameDescription = normalizeDescription(archiveItem?.descriptionKo) === product.descriptionKo;
+    const descriptionFields = product.descriptionKo ? {
+      descriptionKo: product.descriptionKo,
+      descriptionJa: normalizeDescription(translatedItem?.descriptionJa) ||
+        (sameDescription ? normalizeDescription(archiveItem?.descriptionJa) : ""),
+      descriptionEn: normalizeDescription(translatedItem?.descriptionEn) ||
+        (sameDescription ? normalizeDescription(archiveItem?.descriptionEn) : ""),
+    } : {};
 
     if (requirements.productJa && !nameJa) {
       throw new Error(`상품 ${product.id}의 일본어 상품명 번역 결과가 비어 있습니다.`);
@@ -848,7 +1012,9 @@ function createCurrentResults(
       nameKo: product.nameKo,
       nameJa,
       nameEn,
+      ...descriptionFields,
       options,
+      ...(translatedItem?.specs.length ? { specs: translatedItem.specs } : {}),
     };
   });
 }
@@ -867,6 +1033,8 @@ async function translateResultDataInternal(
     collectionMode = "general",
     sourceMall = "",
     openAi,
+    client,
+    expectedTranslationSources,
   } = {},
 ) {
   throwIfAborted(signal);
@@ -880,21 +1048,26 @@ async function translateResultDataInternal(
     products: groupedProducts,
     skippedOptions,
   } = groupInventoryItems(inventoryItems);
+  const rules = await listTranslationRules();
   const archive = await readArchive(sourceMall);
   const products = mergeDetailProductsWithArchive(
     groupedProducts,
     archive,
     collectionMode,
+    expectedTranslationSources,
   );
   const requirements = getTranslationRequirements(collectionMode);
   const tasks = createTranslationTasks(
     products,
     archive,
     requirements,
+    rules,
   );
   const translations = await translateAllTasks(tasks, {
     signal,
     openAi,
+    client,
+    rules,
   });
   const currentResults = createCurrentResults(
     products,
@@ -904,18 +1077,27 @@ async function translateResultDataInternal(
   );
   throwIfAborted(signal);
 
+  const saveTranslations = () => updateProductArchive(
+    currentResults.map(product => ({ ...product, sourceMall })),
+    { source: "translation", expectedTranslationSources },
+  );
+  // 복구 번역은 잠금 안에서 원문이 일치한 상품만 실행 결과로 내보낸다.
+  let archiveUpdate;
+  let translatedItems = currentResults;
+  if (expectedTranslationSources?.size) {
+    archiveUpdate = await saveTranslations();
+    const savedIds = new Set(archiveUpdate.currentProducts.map(product => product.id));
+    translatedItems = currentResults.filter(product => savedIds.has(product.id));
+  }
   if (outputPath) {
     await fs.writeFile(
       outputPath,
-      `${JSON.stringify(currentResults, null, 2)}\n`,
+      `${JSON.stringify(translatedItems, null, 2)}\n`,
       "utf8",
     );
   }
 
-  const archiveUpdate = await updateProductArchive(
-    currentResults.map((product) => ({ ...product, sourceMall })),
-    { source: "translation" },
-  );
+  archiveUpdate ??= await saveTranslations();
 
   console.log(`[번역 모드] ${collectionMode}`);
   console.log(`[입력 상품 row] ${inventoryItems.length}개`);
@@ -930,7 +1112,7 @@ async function translateResultDataInternal(
   console.log(`[아카이브 저장] ${archiveUpdate.archivePath}`);
 
   return {
-    translatedItems: currentResults,
+    translatedItems,
     skippedOptions,
     taskCount: tasks.length,
     archivePath: archiveUpdate.archivePath,
@@ -939,18 +1121,162 @@ async function translateResultDataInternal(
 }
 
 /** 동시 실행 시 archive.json이 덮어써지지 않게 순차 처리한다. */
-function translateResultData(json, options = {}) {
-  const queuedOptions = {
-    ...options,
-    openAi: resolveOpenAiOptions(options.openAi),
-  };
-  const queued = translationQueue.then(() =>
-    translateResultDataInternal(json, queuedOptions),
-  );
-
+function queueTranslationOperation(operation) {
+  const queued = translationQueue.then(operation);
   translationQueue = queued.catch(() => undefined);
-
   return queued;
+}
+
+function translateResultData(json, options = {}) {
+  const queuedOptions = { ...options, openAi: resolveOpenAiOptions(options.openAi) };
+  return queueTranslationOperation(() => translateResultDataInternal(json, queuedOptions));
+}
+
+function batchProductTexts(products) {
+  const batches = [];
+  let batch = [];
+  let size = 0;
+  for (const product of products) {
+    const productSize = JSON.stringify(product).length;
+    if (batch.length && (batch.length >= DESCRIPTION_BATCH_SIZE || size + productSize > 12_000)) {
+      batches.push(batch);
+      batch = [];
+      size = 0;
+    }
+    batch.push(product);
+    size += productSize;
+  }
+  if (batch.length) batches.push(batch);
+  return batches;
+}
+
+function prepareProductTextRequest({ key, nameKo, descriptionKo, options = [], specs = [] }, rules, language) {
+  nameKo = normalizeDescription(nameKo);
+  descriptionKo = normalizeDescription(descriptionKo);
+  options = options.map(option => ({ index: option.index, nameKo: normalizeDescription(option.nameKo) }))
+    .filter(option => option.nameKo);
+  specs = specs.map(spec => ({
+    index: spec.index,
+    labelKo: normalizeDescription(spec.labelKo),
+    valueKo: normalizeDescription(spec.valueKo),
+  })).filter(spec => spec.labelKo || spec.valueKo);
+  return {
+    key,
+    nameKo,
+    descriptionKo,
+    ...(options.length ? { options } : {}),
+    ...(specs.length ? { specs } : {}),
+    ...selectTranslationRules(rules, {
+      [language]: [nameKo, descriptionKo, ...options.map(option => option.nameKo),
+        ...specs.flatMap(spec => [spec.labelKo, spec.valueKo])],
+    }),
+  };
+}
+
+function localizeTextFields(source, translated, fields, suffix) {
+  const result = {};
+  for (const field of fields) {
+    const original = source[`${field}Ko`];
+    const value = original ? normalizeDescription(translated[field]) : "";
+    if (original && !value) return null;
+    result[`${field}${suffix}`] = value;
+  }
+  return result;
+}
+
+function localizeTextRows(sources, translated, fields, suffix) {
+  const byIndex = new Map(translated.map(row => [row.index, row]));
+  if (byIndex.size !== sources.length || translated.length !== sources.length) return null;
+  const rows = [];
+  for (const source of sources) {
+    const match = byIndex.get(source.index);
+    if (!match) return null;
+    const fieldsResult = localizeTextFields(source, match, fields, suffix);
+    if (!fieldsResult) return null;
+    rows.push({ index: source.index, ...fieldsResult });
+  }
+  return rows;
+}
+
+/** 보관된 상품명·설명·옵션명·스펙을 지정한 언어로 다시 번역한다. */
+async function retranslateProductTexts(products, { targetLanguage, openAi, signal, rules, client } = {}) {
+  throwIfAborted(signal);
+  if (typeof targetLanguage !== "string" || !Object.hasOwn(TRANSLATION_LANGUAGES, targetLanguage)) {
+    throw new Error("번역 대상 언어를 선택하세요.");
+  }
+  if (!products.length) return [];
+
+  const { apiKey, model } = resolveOpenAiOptions(openAi);
+  client ??= createOpenAIClient(apiKey, { timeout: 60_000 });
+  rules ??= await listTranslationRules();
+  const requestItems = products.map(product => prepareProductTextRequest(product, rules, targetLanguage));
+  const language = TRANSLATION_LANGUAGES[targetLanguage];
+  const suffix = targetLanguage === "ja" ? "Ja" : "En";
+  const translatedItems = [];
+  let completedRequests = 0;
+  let requestError;
+
+  const waves = chunk(batchProductTexts(requestItems), PARALLEL_REQUESTS);
+  for (const wave of waves) {
+    throwIfAborted(signal);
+    const settled = await Promise.allSettled(wave.map(async (items) => {
+      const response = await client.responses.parse({
+        model,
+        store: false,
+        input: [
+          {
+            role: "system",
+            content: [
+              `Translate Korean ecommerce product names, descriptions, option names, and specification labels and values into ${language}.`,
+              "Translate nameKo into name and descriptionKo into description, preserving paragraph breaks.",
+              "Translate each option nameKo into name. Translate each spec labelKo into label and valueKo into value.",
+              "Return one option and spec result for every corresponding input row, retaining its index exactly. Return an empty array when no rows are supplied.",
+              "Return empty strings for empty source fields. Preserve brands, model numbers, dimensions, units, and quantities.",
+              "Return one result for each input item and preserve its key exactly.",
+              RULE_PROMPT_INSTRUCTIONS,
+            ].join(" "),
+          },
+          { role: "user", content: JSON.stringify({ items }) },
+        ],
+        text: { format: zodTextFormat(ProductTextBatchResult, "product_text_retranslation_batch") },
+      }, { signal });
+      const parsed = ProductTextBatchResult.safeParse(response?.output_parsed);
+      if (!parsed.success) throw new Error("재번역 응답 형식이 올바르지 않습니다.");
+      const byKey = new Map();
+      for (const item of parsed.data.items) {
+        byKey.set(item.key, byKey.has(item.key) ? null : item);
+      }
+      return items.flatMap(input => {
+        const item = byKey.get(input.key);
+        if (!item) return [];
+        const result = localizeTextFields(input, item, ["name", "description"], suffix);
+        const options = localizeTextRows(input.options || [], item.options, ["name"], suffix);
+        const specs = localizeTextRows(input.specs || [], item.specs, ["label", "value"], suffix);
+        if (!result || !options || !specs) return [];
+        return [{
+          key: input.key,
+          ...result,
+          ...(options.length ? { options } : {}),
+          ...(specs.length ? { specs } : {}),
+        }];
+      });
+    }));
+
+    for (const result of settled) {
+      if (result.status === "fulfilled") {
+        completedRequests += 1;
+        translatedItems.push(...result.value);
+      } else {
+        requestError ??= result.reason;
+      }
+    }
+  }
+  throwIfAborted(signal);
+  if (!completedRequests) {
+    const status = Number.isInteger(requestError?.status) ? ` (HTTP ${requestError.status})` : "";
+    throw new Error(`OpenAI 상품 재번역 요청에 실패했습니다.${status}`);
+  }
+  return translatedItems;
 }
 
 /** 명령행에서 JSON 파일을 번역한다. */
@@ -981,4 +1307,6 @@ if (require.main === module) {
 
 module.exports = {
   translateResultData,
+  queueTranslationOperation,
+  retranslateProductTexts,
 };

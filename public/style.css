@@ -267,6 +267,11 @@ code {
   text-overflow: ellipsis;
 }
 
+.nav-label-wrap {
+  white-space: normal;
+  word-break: keep-all;
+}
+
 /* 메인 콘텐츠 영역 */
 .app-main {
   flex: 1;
@@ -508,6 +513,41 @@ h3 {
 
 .collector-form {
   margin-top: 24px;
+}
+
+#lifecycleForm .field-requirement {
+  margin-left: 3px;
+  color: var(--primary);
+  font-size: 0.78rem;
+}
+
+#lifecycleScopeField.scope-summary {
+  flex-flow: row wrap;
+  align-items: baseline;
+  gap: 6px 14px;
+  border-radius: 8px;
+  background: var(--surface-muted);
+  padding: 10px 14px;
+  font-size: 0.9rem;
+}
+
+#lifecycleScopeField .form-note {
+  margin: 0;
+}
+
+.lifecycle-execution {
+  min-width: 0;
+  margin: 24px 0 0;
+  border: 0;
+  border-top: 1px solid var(--line);
+  padding: 16px 0 0;
+}
+
+.lifecycle-execution legend {
+  padding: 0 10px 0 0;
+  color: var(--muted);
+  font-size: 0.9rem;
+  font-weight: 700;
 }
 
 .form-grid {
@@ -980,6 +1020,13 @@ button:disabled {
   display: none !important;
 }
 
+.individual-result {
+  max-height: 24rem;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
 .modal-card {
   width: min(960px, 100%);
   max-height: calc(100vh - 48px);
@@ -989,6 +1036,64 @@ button:disabled {
   background: var(--surface);
   padding: 24px;
   box-shadow: 0 24px 80px color-mix(in oklab, var(--text) 25%, transparent);
+}
+
+.translation-prompt-dialog {
+  width: min(720px, calc(100% - 32px));
+  color: var(--text);
+}
+
+.translation-prompt-dialog::backdrop {
+  background: var(--overlay);
+}
+
+.translation-prompt-form fieldset {
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.translation-prompt-form textarea {
+  resize: vertical;
+}
+
+.translation-prompt-form-action {
+  display: flex;
+  align-items: flex-end;
+  justify-content: flex-end;
+}
+
+.translation-prompt-status {
+  margin: 16px 0 0;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+
+.translation-prompt-status.is-error {
+  color: var(--danger);
+}
+
+.translation-prompt-rules {
+  margin-top: 20px;
+  padding-top: 16px;
+  border-top: 1px solid var(--line);
+}
+
+#translationPromptList {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+#translationPromptList .account-item > div:first-child {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.translation-prompt-instruction {
+  margin: 8px 0 0;
+  white-space: pre-wrap;
 }
 
 .modal-header,
@@ -1020,6 +1125,29 @@ button:disabled {
 
 .account-register-box .field + .field {
   margin-top: 14px;
+}
+
+#registerAccountButton {
+  margin-top: 18px;
+}
+
+#accountList .account-item > div:first-child {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.account-scope-field {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.account-scope-field select {
+  width: auto;
+  min-height: 34px;
+  padding: 4px 8px;
+  font-size: 0.85rem;
 }
 
 .modal-help {

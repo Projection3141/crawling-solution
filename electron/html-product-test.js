@@ -8,6 +8,7 @@ const cheerio = require('cheerio');
 const { parseDetailHtml, prepareDetailImages } = require('../src/malls/cheonyu/detail');
 const { createBackendProducts } = require('../src/utils/backend-product');
 const { normalizeProxyCredentials } = require('../src/config');
+const { ensureDataImpulseTaskProxy } = require('../src/utils/collection-proxy');
 const { getLightweightLaunchArgs, installLightweightNetworkPolicy } = require('../src/utils/browser');
 const { createSanitizer } = require('../src/utils/collection-diagnostics');
 const { requireProxy } = require('../src/utils/required-proxy');
@@ -112,10 +113,14 @@ function compareProducts(current, baseline) {
 }
 
 async function findBaseline(directory, id) {
-  const files = await fs.readdir(directory).catch(() => []);
-  const candidates = await Promise.all(files.filter((name) => /^v\d+\.\d+\.\d+_archive\.json$/.test(name)).map(async (name) => {
-    const file = path.join(directory, name); const stat = await fs.stat(file).catch(() => null);
-    return stat && stat.size <= 64 * 1024 * 1024 ? { file, mtime: stat.mtimeMs } : null;
+  const entries = await fs.readdir(directory, { withFileTypes: true }).catch(() => []);
+  const candidates = await Promise.all(entries.map(async entry => {
+    let file;
+    if (entry.isDirectory() && /^v\d+\.\d+\.\d+$/.test(entry.name)) file = path.join(directory, entry.name, 'archive.json');
+    else if (entry.isFile() && /^v\d+\.\d+\.\d+_archive\.json$/.test(entry.name)) file = path.join(directory, entry.name);
+    else return null;
+    const stat = await fs.stat(file).catch(() => null);
+    return stat?.isFile() && stat.size <= 64 * 1024 * 1024 ? { file, mtime: stat.mtimeMs } : null;
   }));
   for (const candidate of candidates.filter(Boolean).sort((a, b) => b.mtime - a.mtime)) {
     try {
@@ -132,7 +137,7 @@ async function browserSample(target, { proxy, showBrowser, signal } = {}) {
   requireProxy(proxy, '천유 HTML 브라우저 비교');
   for (const previous of comparisonBrowsers) if (!previous.isConnected()) comparisonBrowsers.delete(previous);
   if (comparisonBrowsers.size) throw new Error('이전 비교 브라우저의 종료가 확인되지 않았습니다. 남은 창을 닫은 후 다시 실행하세요.');
-  const { chromium } = require('playwright');
+  const { chromium } = require('rebrowser-playwright');
   const browser = await chromium.launch({ headless: !showBrowser, args: getLightweightLaunchArgs({ showBrowser }), timeout: 30000 });
   comparisonBrowsers.add(browser);
   browser.once('disconnected', () => comparisonBrowsers.delete(browser));
@@ -178,10 +183,10 @@ function createHtmlProductTester({ getProxy, archiveDirectory, diagnosticDirecto
       const target = productUrl(input.url);
       const profile = input.proxyProfileId ? getProxy(String(input.proxyProfileId)) : null;
       if (input.proxyProfileId && !profile) throw new Error('선택한 프록시를 찾을 수 없습니다.');
-      const proxy = profile ? normalizeProxyCredentials(profile, 'HTML 테스트 프록시') : undefined;
+      const proxy = profile ? ensureDataImpulseTaskProxy(normalizeProxyCredentials(profile, 'HTML 테스트 프록시'), profile.provider) : undefined;
       requireProxy(proxy, '천유 HTML 테스트');
       if (proxy && !proxy.server.startsWith('http:')) throw new Error('이 HTML 테스트는 HTTP 프록시만 지원합니다.');
-      const sanitize = createSanitizer([proxy?.username, proxy?.password]);
+      const sanitize = createSanitizer([profile?.username, proxy?.username, proxy?.password]);
       const controller = new AbortController(); active = controller;
       const report = { testId: randomUUID(), startedAt: new Date().toISOString(), productId: target.id,
         productUrl: target.url, proxyName: profile?.name || '직접 연결', proxyServer: proxy?.server || '', anonymous: true };

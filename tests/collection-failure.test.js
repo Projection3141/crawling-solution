@@ -3,6 +3,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
 const { test } = require("node:test");
+const { resolveRunConfig } = require("../src/config");
 const {
   classifyCollectionFailure, isTerminalStickyConnectionError, isRecoverableStickySessionError,
 } = require("../src/utils/collection-failure");
@@ -41,7 +42,7 @@ function createRepeatFixture() {
     },
     handleStateChanged: () => {}, renderRunList: () => {}, showError: (message) => errors.push(message),
   });
-  for (const name of ["getRepeatIntervalMs", "getNextRepeatRunAt", "getRunRepeatStopReason", "clearRepeatPlan", "withCollectionRetryAccounts", "requireRegisteredAccountPayload", "requireCheonyuProxyPayload", "scheduleRepeatRuns"]) {
+  for (const name of ["getRepeatIntervalMs", "getNextRepeatRunAt", "getRunRepeatStopReason", "clearRepeatPlan", "getAccountsForMall", "withCollectionRetryAccounts", "prepareCollectionPayload", "requireRegisteredAccountPayload", "requireCheonyuProxyPayload", "scheduleRepeatRuns"]) {
     const match = appSource.match(new RegExp(`^function ${name}\\([^]*?^\\}`, "m"));
     assert.ok(match, `${name} exists`);
     vm.runInContext(match[0], context);
@@ -69,6 +70,7 @@ test("확정된 차단·프록시 실패는 최종 실패 후 자동 반복을 �
     [new Error("page.goto: net::ERR_TUNNEL_CONNECTION_FAILED at https://fixture.invalid/"), "proxy-connection"],
     [{ code: "ERR_PROXY_CONNECTION_FAILED" }, "proxy-connection"],
     [{ code: "DECODO_SESSION_LOST" }, "proxy-session"],
+    [{ code: "DATAIMPULSE_SESSION_LOST" }, "proxy-session"],
     [{ code: "CART_CLEANUP_INCOMPLETE" }, "cart-state"],
     [{ code: "SITE_LOGIN_TIMEOUT" }, "site-login-timeout"],
     [new Error("CONNECT=502 HTTP=000 TOTAL=10s"), "proxy-connection"],
@@ -192,6 +194,25 @@ test("완료 및 일반 오류의 기존 반복 간격·순서는 유지한다",
   ordinary.context.scheduleRepeatRuns({ runs: [{ id: "temporary", status: "failed", error: "HTTP 502", failure: classifyCollectionFailure({ statusCode: 502 }) }] });
   assert.equal(retry.nextPageOrder, "reverse");
   assert.equal(ordinary.timers.size, 1);
+});
+
+test("반복 회차의 DataImpulse 설정을 등록 프로필에서 다시 준비한다", async () => {
+  const fixture = createRepeatFixture();
+  fixture.addPlan("first");
+  for (const id of ["first", "next-1"]) {
+    fixture.context.scheduleRepeatRuns({ runs: [{ id, status: "completed" }] });
+    await [...fixture.timers.values()][0]();
+  }
+  assert.equal(fixture.requests.length, 2);
+  const ports = fixture.requests.map(request => {
+    assert.equal(request.proxyProfileId, "fixture-proxy");
+    assert.equal(Object.hasOwn(request, "proxy"), false);
+    const config = resolveRunConfig({ ...request, cheonyuProxyProfileId: request.proxyProfileId,
+      cheonyuProxyServer: "http://gw.dataimpulse.com:823", cheonyuProxyProvider: "dataimpulse",
+      cheonyuProxyUsername: "fixture", cheonyuProxyPassword: "fixture" }, {}, ".");
+    return new URL(config.proxy.server).port;
+  });
+  assert.notEqual(ports[0], ports[1]);
 });
 
 test("90일 반복은 타이머 한도를 넘겨도 예약일 전에 실행하지 않는다", async () => {

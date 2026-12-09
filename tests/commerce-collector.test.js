@@ -4,7 +4,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const os = require('node:os');
-const { chromium } = require('playwright');
+const { chromium } = require('rebrowser-playwright');
 const { load } = require('cheerio');
 const { createCommerceCollector } = require('../electron/commerce-collector');
 
@@ -27,7 +27,9 @@ function productList(number, ids, next) {
 test('커머스 전용 로그인, 페이지 이동·중복 제거·요청 개수, 저장 분리, 로그인 오류와 부분 결과', async t => {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'commerce-products-test-'));
   t.after(() => fs.rm(directory, { recursive: true, force: true }));
-  let failSecondPage = false;
+  let secondPageFault = '';
+  let activeProfile = proxyProfile;
+  let loginAttempts = 0;
   const visited = [];
   const progress = [];
   const contexts = [];
@@ -40,12 +42,14 @@ test('커머스 전용 로그인, 페이지 이동·중복 제거·요청 개수
         contexts.push(opts);
         const context = await browser.newContext(opts);
         await context.setOffline(true);
+        context.request.get = () => assert.fail('커머스 수집 중 IP 확인 요청');
         let authorized = false;
         await context.route('**/*', async route => {
           const url = new URL(route.request().url());
           const respond = body => route.fulfill({ contentType: 'text/html; charset=utf-8', body });
           if (url.pathname === login) return respond('<form id="frm"><input id="username"><input type="password" id="userpassword"><button type="button" id="btLogin">로그인</button></form><script>btLogin.onclick=async()=>{const r=await fetch("/auth",{method:"POST",body:JSON.stringify([username.value,userpassword.value])}); if(r.ok) location.replace("cyproduct.html");else alert("계정 정보 확인");};</script>');
           if (url.pathname === '/auth') {
+            loginAttempts++;
             authorized = route.request().postData() === JSON.stringify([credentials.accountId, credentials.password]);
             return route.fulfill({ status: authorized ? 200 : 401, body: '' });
           }
@@ -55,7 +59,16 @@ test('커머스 전용 로그인, 페이지 이동·중복 제거·요청 개수
           assert.equal(url.searchParams.get('listSize'), '500');
           const n = Number(url.searchParams.get('page'));
           visited.push(n);
-          if (failSecondPage && n === 2) return route.fulfill({ status: 403, body: '권한 오류' });
+          if (n === 2 && secondPageFault === 'blocked') return route.fulfill({ status: 403, body: '권한 오류' });
+          if (n === 2 && secondPageFault === 'unavailable') {
+            secondPageFault = 'expired';
+            return route.fulfill({ status: 503, body: '일시 오류' });
+          }
+          if (n === 2 && secondPageFault === 'expired') {
+            secondPageFault = '';
+            authorized = false;
+            return respond('<script>location.replace("/commersAPI/login.html");</script>');
+          }
           return respond(productList(n, n === 1 ? ['001', '002'] : ['002', '003', '004'], n === 1));
         });
         return context;
@@ -63,7 +76,7 @@ test('커머스 전용 로그인, 페이지 이동·중복 제거·요청 개수
     };
   } };
   const collector = createCommerceCollector({ directory: () => directory,
-    getProxy: id => { assert.equal(id, credentials.proxyProfileId); return proxyProfile; },
+    getProxy: id => { assert.equal(id, credentials.proxyProfileId); return activeProfile; },
     browserType, onProgress: value => progress.push(value) });
   const first = collector.run(credentials);
   await assert.rejects(collector.run(credentials), /진행 중/);
@@ -85,13 +98,24 @@ test('커머스 전용 로그인, 페이지 이동·중복 제거·요청 개수
   assert.equal((await collector.run({ ...credentials, count: 1 })).pagesRead, 1);
   const exhausted = await collector.run({ ...credentials, count: 9 });
   assert.equal(exhausted.stopReason, 'endOfList'); assert.equal(exhausted.collected, 4);
-  failSecondPage = true;
+  secondPageFault = 'blocked';
   const partial = await collector.run(credentials);
   assert.equal(partial.stopReason, 'partialError'); assert.equal(partial.collected, 2);
   assert.match(partial.detail, /2페이지.*403/);
   const files = await fs.readdir(directory);
   await assert.rejects(collector.run({ ...credentials, password: 'wrong-secret' }), /커머스 로그인에 실패/);
   assert.deepEqual(await fs.readdir(directory), files);
+
+  activeProfile = { ...proxyProfile, server: 'http://gw.dataimpulse.com:823' };
+  secondPageFault = 'unavailable';
+  const beforeRecovery = { contexts: contexts.length, visits: visited.length, logins: loginAttempts };
+  const recovered = await collector.run(credentials);
+  assert.equal(recovered.stopReason, 'targetReached');
+  assert.equal(recovered.collected, 3);
+  assert.equal(contexts.length, beforeRecovery.contexts + 1);
+  assert.ok(Number(new URL(contexts.at(-1).proxy.server).port) >= 10000);
+  assert.deepEqual(visited.slice(beforeRecovery.visits), [1, 2, 2, 2]);
+  assert.equal(loginAttempts - beforeRecovery.logins, 2);
 });
 
 test('커머스는 미선택·삭제·손상된 프록시에서 브라우저를 열지 않는다', async () => {
@@ -134,9 +158,7 @@ test('커머스 프록시 Context 생성 실패는 직접 연결로 대체하지
     const selected = calls[0].proxy;
     assert.ok(selected);
     assert.equal(selected.password, profile.password);
-    if (profile.provider === 'other') {
-      assert.deepEqual(selected, { server: profile.server, username: profile.username, password: profile.password });
-    } else if (profile.server.includes('dataimpulse')) {
+    if (profile.server.includes('dataimpulse')) {
       const port = Number(new URL(selected.server).port);
       assert.ok(port >= 10000 && port <= 20000);
       assert.equal(selected.username, 'fixture__cr.kr;sessttl.60');
@@ -154,23 +176,25 @@ test('테스트 화면에서 입력한 커머스 계정과 개수를 전송하�
   const $ = load(await fs.readFile(path.join(publicDir, 'index.html'), 'utf8'));
   await page.setContent('<select id="connectionTestProxy"><option value="">프록시 미선택</option>' +
     '<option value="proxy-fixture">프록시</option></select>' + $('section[aria-label="상품 정보 수집(커머스)"]').toString());
-  let submitted;
-  await page.exposeFunction('collectFixture', input => {
-    submitted = input;
-    return { collected: 7, requested: 7, pagesRead: 1, stopReason: 'targetReached', filePath: 'fixture.json' };
+  await page.evaluate(() => {
+    window.collectorApp = {
+      async collectCommerce(input) {
+        window.submittedCommerceRequest = input;
+        return { collected: 7, requested: 7, pagesRead: 1, stopReason: 'targetReached', filePath: 'fixture.json' };
+      },
+    };
   });
-  await page.evaluate(() => { window.collectorApp = { collectCommerce: window.collectFixture }; });
   await page.addScriptTag({ path: path.join(publicDir, 'commerce-collection-view.js') });
   await page.getByLabel('커머스 ID').fill(credentials.accountId);
   await page.getByLabel('커머스 비밀번호').fill(credentials.password);
   await page.getByLabel('수집할 상품 개수').fill('7');
   await page.getByRole('button', { name: '수집', exact: true }).click();
-  assert.equal(submitted, undefined);
+  assert.equal(await page.evaluate(() => window.submittedCommerceRequest), undefined);
   assert.match(await page.getByRole('status').innerText(), /프록시를 먼저 선택/);
   await page.locator('#connectionTestProxy').selectOption(credentials.proxyProfileId);
   await page.getByRole('button', { name: '수집', exact: true }).click();
   await page.waitForFunction(() => document.getElementById('commerceStatus').textContent.includes('fixture.json'));
-  assert.deepEqual(submitted, { ...credentials, count: 7 });
+  assert.deepEqual(await page.evaluate(() => window.submittedCommerceRequest), { ...credentials, count: 7 });
   assert.match(await page.getByRole('status').innerText(), /수집 완료 · 요청 7개 중 7개 저장/);
   assert.equal(await page.getByLabel('커머스 비밀번호').inputValue(), '');
 });

@@ -56,15 +56,10 @@ function classifyCollectionFailure(error) {
     };
   }
 
-  if (descriptions.some(item => item.code === "SITE_LOGIN_TIMEOUT")) {
-    return { kind: "site-login-timeout", code: "SITE_LOGIN_TIMEOUT", statusCode: null,
-      stopAutoRepeat: true, message: "60초 안에 천유 로그인을 확인하지 못해 자동 반복을 중단했습니다. 저장한 결과와 계정 상태를 확인하세요." };
-  }
-
-  const loginDenied = descriptions.some(item => ["SITE_LOGIN_FAILED", "CHEONYU_LOGIN_REQUIRED"].includes(item.code) ||
-    /천유닷컴 로그인 성공 확인에 실패했습니다|자동 프로그램으로는 로그인할 수 없습니다/.test(item.message));
+  const loginDenied = descriptions.find(item => item.statusCode === 401 || ["SITE_LOGIN_FAILED", "CHEONYU_LOGIN_REQUIRED"].includes(item.code) ||
+    /\bHTTP(?:\s+code)?\s*[:=]?\s*401\b|천유닷컴 로그인 성공 확인에 실패했습니다|자동 프로그램으로는 로그인할 수 없습니다/i.test(item.message));
   if (loginDenied) {
-    return { kind: "site-authentication", code: "SITE_LOGIN_FAILED", statusCode: null,
+    return { kind: "site-authentication", code: "SITE_LOGIN_FAILED", statusCode: loginDenied.statusCode || null,
       stopAutoRepeat: true, message: "천유 로그인을 확인하지 못해 자동 반복을 중단했습니다. 계정과 사이트의 로그인 응답을 확인하세요." };
   }
 
@@ -90,6 +85,11 @@ function classifyCollectionFailure(error) {
       stopAutoRepeat: true,
       message: "프록시 연결 실패로 자동 반복을 중단했습니다. 테스트 화면에서 연결을 확인한 후 수동으로 다시 실행하세요.",
     };
+  }
+
+  if (descriptions.some(item => item.code === "SITE_LOGIN_TIMEOUT")) {
+    return { kind: "site-login-timeout", code: "SITE_LOGIN_TIMEOUT", statusCode: null,
+      stopAutoRepeat: true, message: "60초 안에 천유 로그인을 확인하지 못해 자동 반복을 중단했습니다. 저장한 결과와 계정 상태를 확인하세요." };
   }
 
   const statusCode = descriptions.find((item) =>

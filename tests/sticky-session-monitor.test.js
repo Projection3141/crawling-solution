@@ -1,6 +1,8 @@
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
-const { monitorCollectionSession } = require("../src/utils/collection-proxy");
+const fs = require("node:fs");
+const vm = require("node:vm");
+const { ensureDataImpulseTaskProxy, monitorCollectionSession } = require("../src/utils/collection-proxy");
 const { createCollectionDiagnostics } = require("../src/utils/collection-diagnostics");
 const { needsStickyTunnelConfirmation } = require("../src/utils/collection-failure");
 
@@ -26,6 +28,64 @@ function fixture(sequence, options = {}) {
     get requests() { return requests; }, failures, waits, probeOptions,
   };
 }
+
+test("DataImpulse jobs get separate ports and share the first observed IP across their contexts", async () => {
+  const profile = { server: "http://gw.dataimpulse.com:823", username: "test__cr.kr", password: "test-secret" };
+  const first = ensureDataImpulseTaskProxy(profile);
+  assert.equal(ensureDataImpulseTaskProxy(first), first);
+  assert.notEqual(ensureDataImpulseTaskProxy(profile).server, first.server);
+  assert.match(first.username, /__cr\.kr;sessttl\.60$/);
+  const context = await fixture([response()], { taskProxy: first }).start();
+  context.stop();
+  const sibling = fixture([response()], { taskProxy: first });
+  const activeSibling = await sibling.start();
+  const reopened = fixture([response("192.0.2.2")], { taskProxy: first });
+  try {
+    await assert.rejects(reopened.start(), { code: "DATAIMPULSE_SESSION_LOST" });
+    assert.equal(reopened.failures[0].details.reason, "SESSION_IP_CHANGED");
+    assert.equal(sibling.failures[0], reopened.failures[0]);
+    await assert.rejects(activeSibling.check(), { code: "DATAIMPULSE_SESSION_LOST" });
+    assert.equal(sibling.requests, 1);
+    const later = fixture([], { taskProxy: first });
+    await assert.rejects(later.start(), { code: "DATAIMPULSE_SESSION_LOST" });
+    assert.equal(later.requests, 0);
+  } finally { activeSibling.stop(); }
+});
+
+test("collection observation stays active after two hours, IP changes, and unavailable IP probes", async () => {
+  let now = 0;
+  const f = fixture([response(), response("192.0.2.2"), response(IP, 403), response("192.0.2.2")], {
+    now: () => now, allowIpChanges: true,
+  });
+  const monitor = await f.start();
+  try {
+    now = 2 * 60 * 60_000;
+    assert.equal(await monitor.check(), true);
+    assert.equal(await monitor.check(), false);
+    assert.equal(await monitor.check(), false);
+    assert.equal(f.failures.length, 0);
+  } finally { monitor.stop(); }
+});
+
+test("a running DataImpulse job keeps its reserved port across the provider's rotation interval", () => {
+  let now = 0;
+  const proxyFile = require.resolve("../src/utils/collection-proxy");
+  const module = { exports: {} };
+  vm.runInNewContext(fs.readFileSync(proxyFile, "utf8"), { module, URL, FinalizationRegistry,
+    require(id) {
+      if (id === "node:crypto") return { randomInt: () => 10000 };
+      if (id === "node:perf_hooks") return { performance: { now: () => now } };
+      return require("../src/utils/decodo");
+    },
+  });
+  const allocate = module.exports.ensureDataImpulseTaskProxy;
+  const profile = { server: "http://gw.dataimpulse.com:823", username: "fixture", password: "fixture" };
+  const first = allocate(profile);
+  now += 2 * 60 * 60_000;
+  assert.equal(allocate(first), first);
+  assert.equal(new URL(first.server).port, "10000");
+  assert.equal(new URL(allocate(profile).server).port, "10001");
+});
 
 test("temporary probe failures recover on the same session without exposing raw request errors", async () => {
   const lines = [];

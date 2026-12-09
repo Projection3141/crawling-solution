@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>상품 아카이브 API · Mall Collector</title>
+  <link rel="stylesheet" href="/docs/assets/style.css">
+  <script src="/docs/assets/app.js" defer></script>
+</head>
+<body>
+  <header><div class="wrap brand"><strong>Mall Collector</strong><span>개발자 문서</span><a href="/openapi.json">OpenAPI JSON ↗</a></div></header>
+  <main class="wrap">
+    <section class="intro">
+      <h1>상품 아카이브 API</h1>
+      <p>천유와 과자생각의 상품 정보와 재고를 조회하고, 필요한 상품을 수집하거나 번역 규칙을 관리합니다.</p>
+      <nav aria-label="문서 목차"><a href="#reference">API 레퍼런스</a><a href="#authentication">토큰 사용법</a><a href="#fields">데이터 규칙</a></nav>
+    </section>
+    <section id="reference">
+      <h2>API 레퍼런스</h2>
+      <p id="loading" role="status">API 명세를 불러오는 중입니다.</p>
+      <div class="reference" id="reference-content" hidden>
+        <aside aria-label="작업 선택" id="operations"></aside>
+        <article id="operation">
+          <h3 id="title"></h3>
+          <p id="description"></p>
+          <div class="signature"><b id="method"></b><code id="path"></code></div>
+          <form id="tester" autocomplete="off">
+            <div class="params">
+              <label id="site-row">사이트<select id="site"><option value="cheonyu">천유 · cheonyu</option><option value="ccdome">과자생각 · ccdome</option></select></label>
+              <label id="id-row">상품 ID<input id="item-id" value="95371" maxlength="128" spellcheck="false"></label>
+              <label id="rule-id-row" hidden>번역 규칙 ID<input id="rule-id" maxlength="36" spellcheck="false"></label>
+              <label id="view-row">응답 범위<select id="view"><option value="full">상품 전체 · full</option><option value="inventory">재고 · inventory</option></select></label>
+            </div>
+            <label id="body-row">요청 본문 <span class="format">JSON</span><textarea id="body" rows="6" spellcheck="false"></textarea></label>
+            <fieldset id="collect-fields" hidden disabled>
+              <legend>수집 요청</legend>
+              <label>상품 ID<input id="collect-id" type="text" inputmode="numeric" pattern="[1-9][0-9]{0,127}" maxlength="128" autocomplete="off" required></label>
+              <p id="cheonyu-account-note" class="note">천유에서 사용할 수 있는 가장 최근 등록 계정을 앱에서 자동으로 선택합니다.</p>
+              <fieldset id="collect-account-fields" hidden disabled>
+                <legend>등록 계정</legend>
+                <div class="params">
+                  <label>계정 ID<input data-secret id="collect-account" type="password" autocomplete="off" spellcheck="false" required></label>
+                  <label>계정 비밀번호<input data-secret id="collect-password" type="password" autocomplete="off" required></label>
+                </div>
+              </fieldset>
+              <label id="proxy-choice" hidden><input id="use-proxy" type="checkbox">등록 프록시로 연결</label>
+              <fieldset id="collect-proxy">
+                <legend>등록 프록시</legend>
+                <label>프록시 주소<input data-secret id="proxy-server" type="text" placeholder="http://proxy.example:8080" autocomplete="off" spellcheck="false" required></label>
+                <div class="params">
+                  <label>프록시 사용자 이름<input data-secret id="proxy-user" type="password" autocomplete="off" spellcheck="false"></label>
+                  <label>프록시 비밀번호<input data-secret id="proxy-password" type="password" autocomplete="off"></label>
+                </div>
+                <p class="note">인증 없이 등록한 프록시는 사용자 이름과 비밀번호를 모두 비우세요.</p>
+              </fieldset>
+              <p class="note">앱에 등록한 값을 입력하세요. 계정 ID와 비밀번호는 대소문자를 구분합니다. 입력한 계정·프록시 정보는 요청 전송 후 지웁니다.</p>
+            </fieldset>
+            <details id="schema-row"><summary>허용하는 본문 필드</summary><div id="schema-fields"></div></details>
+            <details><summary>요청·응답 예시</summary><h4>curl 요청</h4><pre id="curl"></pre><h4>성공 응답 예시 · 주요 필드</h4><pre id="example"></pre></details>
+            <div class="send-section">
+              <label>API 토큰<input id="token" type="password" placeholder="발급받은 토큰 입력" autocomplete="off" spellcheck="false" required></label>
+              <p class="note" id="scope"></p>
+              <button id="send" type="submit">요청 보내기</button>
+            </div>
+          </form>
+          <div id="result" hidden><h4 id="http-status" aria-live="polite"></h4><pre id="output" tabindex="0"></pre></div>
+        </article>
+      </div>
+      <noscript>요청 테스트 화면은 JavaScript가 필요합니다. <a href="/openapi.json">OpenAPI 명세</a>에서 전체 경로와 요청 형식을 확인하세요.</noscript>
+    </section>
+    <div class="guides">
+      <section id="authentication">
+        <h2>토큰 사용법</h2>
+        <p>운영자가 로컬 관리 페이지에서 발급한 토큰을 각 요청의 헤더에 넣으세요. 이 페이지에 입력한 토큰은 현재 페이지에서만 사용합니다.</p>
+        <pre>Authorization: Bearer &lt;발급받은 토큰&gt;</pre>
+        <p>읽기 토큰(<code>read</code>)은 상품 및 번역 규칙 조회에 사용합니다. 쓰기 토큰(<code>write</code>)으로는 모든 조회와 상품 등록, 재고 수정, 단건 수집, 번역 규칙 추가·삭제를 실행할 수 있습니다. JSON 본문을 보낼 때에는 <code>Content-Type: application/json</code>을 지정하세요.</p>
+      </section>
+      <section id="fields">
+        <h2>데이터 규칙</h2>
+        <dl>
+          <dt>상품 식별</dt><dd><code>sourceMall</code>과 <code>id</code>로 식별합니다. ID는 문자열로 보내세요.</dd>
+          <dt>수량과 품절</dt><dd><code>stockQuantity</code>의 <code>0</code>은 확인한 수량이고 <code>null</code>은 수량 미확인입니다. <code>isSoldOut</code>은 상품의 <code>saleStatus</code> 또는 옵션의 <code>status</code>가 <code>ON_SALE</code>이면 <code>false</code>, <code>SOLD_OUT</code>이면 <code>true</code>입니다. <code>HIDDEN</code>, 빈 값 및 그 밖의 상태는 <code>null</code>입니다.</dd>
+          <dt>조회 시점</dt><dd><code>updatedAt</code>은 상품 정보의 마지막 변경 시각입니다. 새 수집에서 같은 필드를 확인하면 수집값을 반영합니다.</dd>
+          <dt>앱 연결</dt><dd>단건 수집은 서버와 같은 PC의 Mall Collector 앱이 처리합니다. 앱의 <strong>새 수집 → 개별 수집</strong>에서 연결 상태를 확인하세요. API 수집은 브라우저 창을 표시하고 이미지를 차단합니다. 진행 상황과 결과는 앱의 실행 내역에 표시됩니다.</dd>
+          <dt>계정과 프록시</dt><dd>천유는 요청마다 해당 사이트에서 사용할 수 있는 가장 최근 등록 계정을 앱에서 선택합니다. 등록 프록시의 <code>server</code>, <code>username</code>, <code>password</code>를 보내세요. 과자생각은 <code>account</code>에 등록 계정의 <code>id</code>와 <code>password</code>를 보냅니다. <code>proxy</code>를 생략하면 직접 연결하고, 지정하면 일치하는 등록 프록시를 사용합니다.</dd>
+          <dt>단건 수집</dt><dd>조회 요청은 아카이브에 저장된 값을 반환합니다. 수집 요청은 아카이브에 이미 등록된 상품 ID 한 건을 받아 쇼핑몰에서 확인한 항목을 저장한 후 응답합니다. 수집용 ID는 0 이외의 숫자로 시작하는 1~128자리 문자열입니다. 같은 사이트로 보내는 다음 수집 요청은 앞선 수집이 완료된 뒤 실행하세요.</dd>
+          <dt>사이트별 수집 범위</dt><dd>천유에서 옵션을 확인하기 위해 추가한 장바구니 행은 확인 후 정리합니다. 과자생각은 ID가 일치하는 상품의 판매·품절 상태와 상세정보를 갱신합니다. 과자생각의 정확한 재고 수량과 상세에서 확인되지 않은 옵션 바코드는 이전 아카이브 값을 반환하며, 기록이 없으면 <code>null</code>입니다.</dd>
+          <dt>통합·일괄 조회</dt><dd><code>view</code>는 <code>full</code>(기본값) 또는 <code>inventory</code>입니다. 한 요청에 서로 다른 ID를 1~100개 보낼 수 있습니다. 결과는 <code>data</code> 배열로, 찾지 못한 ID는 <code>missingIds</code> 배열로 반환합니다.</dd>
+          <dt>옵션별 수정</dt><dd>기존 옵션의 수량만 수정하려면 <code>{"options":[{"id":"1","stockQuantity":5}]}</code>를 보냅니다. 옵션 ID는 한 요청 안에서 고유해야 합니다. 상위 상품 수량까지 바꾸려면 최상위 <code>stockQuantity</code>도 함께 보내세요.</dd>
+        </dl>
+      </section>
+    </div>
+    <section class="errors"><h2>오류 응답</h2>
+      <p>실패한 요청은 HTTP 상태 코드와 <code>error.code</code>, <code>error.message</code>를 반환합니다.</p>
+      <div id="errors" class="table-wrap"></div>
+    </section>
+  </main>
+</body>
+</html>

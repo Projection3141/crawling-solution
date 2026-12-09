@@ -14,6 +14,7 @@ const {
     dialog,
     ipcMain,
     Menu,
+    MessageChannelMain,
     net,
     protocol,
     safeStorage,
@@ -21,12 +22,17 @@ const {
     shell,
 } = require("electron");
 
+// 상품 파일명과 아카이브 디렉터리는 모듈을 읽을 때 결정된다.
+const { loadEnvironment } = require("./environment");
+const environmentInfo = loadEnvironment(app);
+
 const {
     formatMs,
     getErrorMessage,
     isAbortError,
 } = require("../src/utils/common");
 const { ensureDir, isFile } = require("../src/utils/files");
+const { writeJsonAtomically } = require("../src/utils/detail-checkpoint");
 const {
     getPublicDefaults,
     normalizeProxyCredentials,
@@ -38,6 +44,14 @@ const {
     runCartUpload,
 } = require("../src/cart-uploader");
 const { runCollection } = require("../src/crawler");
+const {
+    CHEONYU_REQUEST_LIMIT_BOUNDS,
+    configureCheonyuRequestLimits,
+    getCheonyuRequestLimits,
+    validateCheonyuRequestLimits,
+} = require("../src/malls/cheonyu/request-limiter");
+const { startDesktopWorker, getArchiveApiStatus } = require("../src/archive-api/desktop-worker");
+const { collectIndividual, individualAccountRegistry, matchIndividualRequest, prepareIndividual, individualError, publicIndividualError } = require("./individual-collection");
 const { runCheonyuOptionBarcodeCollection } = require("../src/malls/cheonyu/option-barcode-collection");
 const { readPopularSurplus } = require("../src/utils/popular-surplus");
 const { createCollectionDiagnostics, createSanitizer } = require("../src/utils/collection-diagnostics");
@@ -53,20 +67,28 @@ const collectionUploadLogFs = require("node:fs/promises");
 const {
     createWonToYenRateScheduler,
 } = require("../translate/convert");
+const { queueTranslationOperation, retranslateProductTexts } = require("../translate/translate");
+const {
+    createTranslationRule, listTranslationRules, addTranslationRule, deleteTranslationRule, withTranslationRuleLock,
+} = require("../translate/rules");
 const {
     createShippingScheduler,
+    initializeShippingArchive,
 } = require("../src/shipping-scheduler");
 const { createProductUploadScheduler } = require("../src/product-upload-scheduler");
-const { loadEnvironment } = require("./environment");
+const { initializeProductArchives, retranslateArchiveProducts } = require("../src/utils/product-archive");
 const { createCredentialStore } = require("./credential-store");
 const { createConnectionTester } = require("./connection-test");
 const { createBrowserTester } = require("./browser-test");
+const { sendGmailTest } = require("./gmail-test");
 const { createHtmlProductTester } = require("./html-product-test");
 const { createTestAccountStore } = require("./test-account-store");
 const { runTestAccountSignup } = require("./test-account-signup");
 const testAccountSignupShutdown = new AbortController();
 const { createBrandCollector } = require("./brand-collector");
 const { createCommerceCollector } = require("./commerce-collector");
+const { createOliveYoungCollector } = require("./oliveyoung-collector");
+const { inferProxyProvider } = require("../src/utils/collection-proxy");
 const { requireProxy } = require("../src/utils/required-proxy");
 const commerceDirectory = () => path.join(app.getPath("userData"), "commerce-products");
 const commerceCollector = createCommerceCollector({
@@ -75,6 +97,13 @@ const commerceCollector = createCommerceCollector({
     onProgress: (progress) => {
         if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(CHANNELS.commerceProgress, progress);
     },
+});
+const oliveYoungCollector = createOliveYoungCollector({
+    getProxy: id => ensureCredentialStore().getProxy(id),
+    getOpenAi: id => resolveOpenAiProfile(id).config,
+    getOutputDirectory: () => selectedOutputRoot,
+    createRunId: () => activeOliveYoungCollection.id,
+    onProgress: reportOliveYoungProgress,
 });
 const brandCollector = createBrandCollector({
     directory: () => path.join(app.getPath("userData"), "brand-collection"),
@@ -104,11 +133,18 @@ const CHANNELS = Object.freeze({
     getState: "collector:get-state",
     testConnection: "collector:test-connection",
     openBrowserTest: "collector:open-browser-test",
+    sendGmailTest: "collector:send-gmail-test",
+    openGoogleSignup: "collector:open-google-signup",
     testProductHtml: "collector:test-product-html",
     runTestAccountSignup: "collector:run-test-account-signup",
+    startAutoSignup: "collector:start-auto-signup",
+    stopAutoSignup: "collector:stop-auto-signup",
     runOptionBarcodeCollection: "collector:run-option-barcode-collection",
     cancelOptionBarcodeCollection: "collector:cancel-option-barcode-collection",
     optionBarcodeProgress: "collector:option-barcode-progress",
+    collectOliveYoung: "collector:collect-olive-young",
+    cancelOliveYoung: "collector:cancel-olive-young",
+    oliveYoungProgress: "collector:olive-young-progress",
     getBrands: "collector:get-brands",
     collectCommerce: "collector:collect-commerce",
     commerceProgress: "collector:commerce-progress",
@@ -117,6 +153,7 @@ const CHANNELS = Object.freeze({
     collectBrands: "collector:collect-brands",
     openBrandDirectory: "collector:open-brand-directory",
     start: "collector:start",
+    setIndividualAccountRegistry: "collector:set-individual-account-registry",
     startBatch: "collector:start-batch",
     cancel: "collector:cancel",
     deleteRun: "collector:delete-run",
@@ -132,6 +169,7 @@ const CHANNELS = Object.freeze({
     getCredentialProfiles: "collector:get-credential-profiles",
     getUploadApiSettings: "collector:get-upload-api-settings",
     saveUploadApiSettings: "collector:save-upload-api-settings",
+    saveCheonyuRequestLimits: "collector:save-cheonyu-request-limits",
     sendTestNotification: "collector:send-test-notification",
     saveShippingAccount: "collector:save-shipping-account",
     deleteShippingAccount: "collector:delete-shipping-account",
@@ -142,6 +180,9 @@ const CHANNELS = Object.freeze({
     deleteProxyProfile: "collector:delete-proxy-profile",
     saveOpenAiProfile: "collector:save-openai-profile",
     deleteOpenAiProfile: "collector:delete-openai-profile",
+    listTranslationRules: "collector:list-translation-rules",
+    addTranslationRule: "collector:add-translation-rule",
+    deleteTranslationRule: "collector:delete-translation-rule",
     stateChanged: "collector:state-changed",
 });
 
@@ -162,6 +203,14 @@ const RESULT_FILE_TYPES = Object.freeze({
         label: "상세 CSV",
         defaultName: "details.csv",
     },
+    imageReview: {
+        label: "이미지 점검 JSON",
+        defaultName: "image-review.json",
+    },
+    oliveYoungResult: {
+        label: "상품 JSON",
+        defaultName: "result.json",
+    },
 });
 
 protocol.registerSchemesAsPrivileged([
@@ -177,7 +226,6 @@ protocol.registerSchemesAsPrivileged([
 ]);
 
 let mainWindow = null;
-let environmentInfo = null;
 let selectedOutputRoot = "";
 let closePromptOpen = false;
 let quitAfterRun = false;
@@ -186,10 +234,43 @@ let shippingScheduler = null;
 let productUploadScheduler = null;
 let wonToYenRateScheduler = null;
 let credentialStore = null;
+let registeredIndividualAccounts = null;
+let desktopWorker;
+let archiveWorkerPoll;
+let archiveWorkerRefresh;
+let archiveWorkerClosing = false;
+const archiveWorkerState = { serverReady: false, workerConnected: false, message: "" };
+const translationRuleShutdown = new AbortController();
+let activeTranslationRuleOperation;
 
 const { loadUploadApiSettings, saveUploadApiSettings } = createUploadApiSettingsStore({
     getUserDataDir: () => environmentInfo?.userDataDir || app.getPath("userData"),
 });
+
+const cheonyuRequestLimitsPath = path.join(environmentInfo.userDataDir, "cheonyu-request-limits.json");
+let cheonyuRequestLimitsSave = Promise.resolve();
+
+async function loadCheonyuRequestLimits() {
+    try {
+        const stored = await fs.promises.readFile(cheonyuRequestLimitsPath, "utf8");
+        configureCheonyuRequestLimits(JSON.parse(stored));
+    } catch (error) {
+        if (error.code !== "ENOENT") {
+            console.warn(`[CHEONYU] 저장한 목록 조회 한도를 읽지 못했습니다: ${getErrorMessage(error)}`);
+        }
+    }
+}
+
+function saveCheonyuRequestLimits(input) {
+    const limits = validateCheonyuRequestLimits(input);
+    const save = cheonyuRequestLimitsSave.then(async () => {
+        await writeJsonAtomically(cheonyuRequestLimitsPath, limits);
+        configureCheonyuRequestLimits(limits);
+        return getCheonyuRequestLimits();
+    });
+    cheonyuRequestLimitsSave = save.catch(() => {});
+    return save;
+}
 
 const COLLECTION_UPLOAD_LOG_DIRECTORY_NAME = "collection-upload-logs";
 let collectionUploadLogRoot = "";
@@ -233,6 +314,7 @@ const collectionAccountLocks = new Map();
 
 let activeCartUpload = null;
 let activeOptionBarcodeCollection = null;
+let activeOliveYoungCollection = null;
 let latestCompletedRunId = "";
 
 /** 결과 파일의 공개 가능 상태만 생성한다. */
@@ -263,6 +345,7 @@ function createPublicApplicationState() {
 
     return {
         runs,
+        archiveWorker: { ...archiveWorkerState },
         activeRunCount: activeRuns.size,
         latestCompletedRunId,
         outputDirectory: selectedOutputRoot,
@@ -275,7 +358,10 @@ function createPublicApplicationState() {
             enabled: true, running: false, pending: false,
             nextRetryAt: null, lastSuccessAt: null, lastError: "",
         },
-        shipping: shippingScheduler?.getState() || {
+        shipping: shippingScheduler ? {
+            ...shippingScheduler.getState(),
+            upload: productUploadScheduler?.getState("shipping"),
+        } : {
             enabled: false,
             running: false,
             intervalMs: 60 * 60 * 1000,
@@ -413,17 +499,16 @@ function findActiveRunByAccountKey(accountKey) {
 
 /** 고정 연결·스티키 세션 단위로 잠그며 새 수집의 비로그인 회전 연결은 공유한다. */
 function createProxySlotLockKey(config) {
-    if (config?.mall !== "cheonyu") return "";
+    if (config?.mall !== "cheonyu" && !(config?.mall === "ccdome" && config.proxy)) return "";
 
     if (!config?.proxy) {
         return "cheonyu:direct";
     }
 
-    // resolveRunConfig에서 공급자와 회전 연결을 검증한 새 수집만 공유한다.
-    // 로그인 수집은 실행별 사용자명/포트에 세션이 포함되어 각각 다른 key가 된다.
+    // Decodo 비로그인 회전 연결만 여러 실행에서 공유한다.
     if (config.anonymousCollection &&
         ["initial", "longTerm", "newProducts"].includes(config.collectionKind) &&
-        ["decodo", "dataimpulse"].includes(config.proxyProvider)) {
+        config.proxyProvider === "decodo") {
         return "";
     }
 
@@ -441,7 +526,7 @@ function createProxySlotLockKey(config) {
 function formatProxySlotLockLabel(proxySlotKey) {
     if (proxySlotKey === "cheonyu:direct") return "천유 직접 연결";
     if (String(proxySlotKey || "").startsWith("cheonyu:proxy:profile:")) {
-        return "천유 등록 프록시";
+        return "등록 프록시";
     }
 
     return "천유 프록시";
@@ -462,7 +547,7 @@ function findActiveRunByProxySlotKey(proxySlotKey) {
 /** 종료 대기 중이며 모든 작업이 끝났으면 앱을 종료한다. */
 function maybeQuitAfterWork() {
     if (!quitAfterRun) return;
-    if (activeRuns.size > 0 || activeCartUpload || activeOptionBarcodeCollection) return;
+    if (activeRuns.size > 0 || activeCartUpload || activeOptionBarcodeCollection || activeOliveYoungCollection) return;
 
     allowImmediateQuit = true;
     app.quit();
@@ -524,6 +609,7 @@ function normalizeRunInput(input) {
         "accountId",
         "accountPw",
         "accountName",
+        "accountMall",
         "localCredentialId",
         "retryAccounts",
 
@@ -531,6 +617,8 @@ function normalizeRunInput(input) {
         "blockImages",
 
         "collectionMode",
+        "collectKind",
+        "productId",
         "collectionKind",
         "inventoryBest",
         "newProductScope",
@@ -577,11 +665,12 @@ function ensureCredentialStore() {
 }
 
 /** 프로필 ID를 main process 내부에서만 실제 프록시 인증정보로 변환한다. */
-function resolveProxyProfileInput(profileId) {
+function resolveProxyProfileInput(profileId, matchedProfile) {
     const normalizedId = String(profileId || "").trim();
     if (!normalizedId) return {};
 
-    const profile = ensureCredentialStore().getProxy(normalizedId);
+    const profile = matchedProfile || ensureCredentialStore().getProxy(normalizedId);
+    if (profile.id !== normalizedId) throw new Error("등록 프록시를 확인하세요.");
     const proxy = requireProxy(profile);
 
     return {
@@ -599,6 +688,7 @@ function resolveProxyRotationInput(profileId) {
     const selected = resolveProxyProfileInput(profileId);
 
     if (!selected.cheonyuProxyProfileId) return selected;
+    if (inferProxyProvider(selected.cheonyuProxyServer) === "dataimpulse") return selected;
 
     const profiles = ensureCredentialStore().getProxies()
         .filter((profile) => profile.includeInRotation !== false);
@@ -648,6 +738,73 @@ function resolveOpenAiProfile(profileId) {
     };
 }
 
+function manageTranslationRule(operation, requestSignal) {
+    const shutdown = translationRuleShutdown.signal;
+    const signal = requestSignal ? AbortSignal.any([shutdown, requestSignal]) : shutdown;
+    return queueTranslationOperation(async () => {
+        signal.throwIfAborted();
+        activeTranslationRuleOperation = withTranslationRuleLock(() => operation(signal), { signal });
+        try {
+            return await activeTranslationRuleOperation;
+        } finally {
+            activeTranslationRuleOperation = undefined;
+        }
+    });
+}
+
+function addProductTranslationRule(input, { signal: requestSignal } = {}) {
+    return manageTranslationRule(async signal => {
+        const candidate = createTranslationRule(input);
+        const savedRules = await listTranslationRules();
+        const latestForLanguage = savedRules.find(rule => rule.targetLanguage === candidate.targetLanguage);
+        const reapplied = latestForLanguage?.sourceText === candidate.sourceText &&
+            latestForLanguage.instruction === candidate.instruction;
+        const rule = reapplied ? latestForLanguage : candidate;
+        const rules = reapplied ? savedRules : [rule, ...savedRules];
+        let openAi;
+        const translateProducts = (products, targetLanguage) => {
+            if (!openAi) {
+                try {
+                    const profileId = input?.openAiProfileId || ensureCredentialStore().getSummary().openAiKeys[0]?.id;
+                    if (!profileId) throw new Error("기존 상품을 재번역하려면 환경설정에서 OpenAI API 키를 등록하세요.");
+                    openAi = resolveOpenAiProfile(profileId).config;
+                } catch (error) {
+                    throw Object.assign(error, { apiCode: "APP_TRANSLATION_PROFILE_REQUIRED" });
+                }
+            }
+            return retranslateProductTexts(products, { targetLanguage, openAi, rules, signal });
+        };
+        let ruleSaved = false;
+        let result;
+        try {
+            result = await retranslateArchiveProducts(rule, translateProducts, {
+                beforeCommit: async () => {
+                    signal.throwIfAborted();
+                    if (!reapplied) {
+                        await addTranslationRule(rule);
+                        ruleSaved = true;
+                    }
+                },
+            });
+        } catch (error) {
+            if (ruleSaved) await deleteTranslationRule(rule.id);
+            throw error;
+        }
+        return {
+            rule,
+            rules,
+            reapplied,
+            retranslation: {
+                matched: result.matchedProductCount,
+                updated: result.updatedProductCount,
+                unchanged: result.unchangedProductCount,
+                failed: result.failedProductCount,
+                skipped: result.skippedProductCount,
+                ...(result.collectionSyncPending && { error: "수집 아카이브 저장이 지연됐습니다. 다음 아카이브 조회 시 다시 동기화합니다." }),
+            },
+        };
+    }, requestSignal);
+}
 
 /** 수집 설정에서 장바구니 계정 잠금용 key를 만든다. */
 function createCollectionAccountKey(config, safeInput) {
@@ -675,6 +832,10 @@ function createPublicRunRequest(config, safeInput) {
         newProductIds: config.newProductIds,
         collectionMode:
             config.collectionMode,
+        ...(safeInput.collectionMode === "individual" && {
+            collectionMode: "individual", productId: safeInput.productId, collectKind: safeInput.collectKind, source: safeInput.source,
+            browserMode: config.headless ? "hide" : config.blockImages ? "show-no-images" : "show",
+        }),
         detailTargetMode:
             config.collectionMode === "detail"
                 ? config.detailTargetMode === "pending"
@@ -766,12 +927,13 @@ function splitCartItemsBySite(items) {
 }
 
 /** 사이트별 로컬 로그인 계정을 검증한다. */
-function getCartAccount(accounts, site) {
+function getCartAccount(accounts, site, optional = false) {
     const source = accounts?.[site];
     const accountId = String(source?.accountId || "").trim();
     const accountPw = String(source?.accountPw || "");
 
     if (!accountId || !accountPw) {
+        if (optional) return null;
         throw new Error(`${site} 장바구니 계정이 선택되지 않았습니다.`);
     }
 
@@ -779,6 +941,7 @@ function getCartAccount(accounts, site) {
         accountId,
         accountPw,
         accountName: String(source?.accountName || ""),
+        accountMall: source.accountMall,
         localCredentialId: String(source?.localCredentialId || ""),
     };
 }
@@ -882,6 +1045,7 @@ function createCartRunConfig(site, account, input, proxyProfileInput = {}) {
             accountId: account.accountId,
             accountPw: account.accountPw,
             accountName: account.accountName,
+            accountMall: account.accountMall,
             localCredentialId: account.localCredentialId,
             ...(site === "cheonyu" ? proxyProfileInput : {}),
             cheonyuUserAgent: input?.cheonyuUserAgent,
@@ -919,18 +1083,8 @@ async function uploadCartItems(input) {
      * 이미 수집에 사용 중이면 중간에 생성된 잠금이 남지 않도록 하기 위함이다.
      */
     for (const site of ["cheonyu", "ccdome"]) {
-        const source = input?.accounts?.[site];
-        const accountId = String(source?.accountId || "").trim();
-        const accountPw = String(source?.accountPw || "");
-
-        if (!accountId || !accountPw) continue;
-
-        const account = {
-            accountId,
-            accountPw,
-            accountName: String(source?.accountName || ""),
-            localCredentialId: String(source?.localCredentialId || ""),
-        };
+        const account = getCartAccount(input?.accounts, site, true);
+        if (!account) continue;
         const accountKey = createAccountLockKey(
             site,
             account.localCredentialId,
@@ -1150,7 +1304,7 @@ async function uploadCartItems(input) {
 /** Playwright 수집을 백그라운드 Promise로 실행한다. */
 async function executeCollection(run, config) {
     const workerConfigs = run.workers?.map(worker => worker.config);
-    const retryAccounts = getRetryAccounts(config, run.safeInput.retryAccounts);
+    const retryAccounts = config.saleStatusOnly ? [] : getRetryAccounts(config, run.safeInput.retryAccounts);
     const timedOutAccounts = new Set();
     const workerSecrets = workerConfigs?.flatMap(worker => [
         worker.accountId, worker.accountPw, worker.proxy?.username, worker.proxy?.password,
@@ -1258,7 +1412,7 @@ async function executeCollection(run, config) {
                 },
             });
         };
-        const result = await diagnostics.run(() => workerConfigs ? runAttempt(config) : runWithAccountRetry({
+        const result = await diagnostics.run(() => workerConfigs || config.saleStatusOnly ? runAttempt(config) : runWithAccountRetry({
             config, accounts: retryAccounts, signal: run.controller.signal,
             acquire: account => acquireCollectionRetry(run, config, account),
             release: () => releaseCollectionLease(run),
@@ -1327,19 +1481,20 @@ async function executeCollection(run, config) {
         // 최종 아카이브·결과 파일 저장이 성공한 실행만 전송 대기열에 넣는다.
         // 서버 장애는 수집 성공을 실패로 바꾸지 않고 전송 상태/내역으로 표시한다.
         try {
-            await productUploadScheduler?.notifyCollectionCompleted();
+            await productUploadScheduler?.notifyCollectionCompleted(config.mall);
         } catch (error) {
             console.error("[PRODUCT UPLOAD QUEUE]", getErrorMessage(error));
         }
     } catch (error) {
-        const canceled = error?.code !== "CART_CLEANUP_INCOMPLETE" &&
+        const classification = classifyCollectionFailure(error);
+        const canceled = classification.kind !== "cart-state" &&
             (run.controller.signal.aborted || isAbortError(error));
         const finishedAtMs = Date.now();
         const current = runStates.get(run.id);
         const savedResult = runResults.get(run.id);
         const failure = canceled ? null : error?.code === "ACCOUNT_RETRY_EXHAUSTED"
-            ? { ...classifyCollectionFailure(error), stopAutoRepeat: true, code: error.code, message: error.message }
-            : classifyCollectionFailure(error);
+            ? { ...classification, code: error.code, message: error.message }
+            : classification;
         diagnostics.record(canceled ? "run.canceled" : "run.failed", {
             error,
             failure,
@@ -1397,7 +1552,9 @@ function acquireCollectionRetry(run, initialConfig, account) {
     if (cartAccountLocks.has(accountKey) || collectionAccountLocks.has(accountKey) || findActiveRunByAccountKey(accountKey)) return null;
     const config = createRetryConfig(initialConfig, account);
     const proxySlotKey = createProxySlotLockKey(config);
-    if (findActiveRunByProxySlotKey(proxySlotKey) || (proxySlotKey && activeCartUpload?.proxySlotKeys?.has(proxySlotKey))) return null;
+    const owner = findActiveRunByProxySlotKey(proxySlotKey);
+    if ((owner && owner !== run && !owner.workers?.includes(run)) ||
+        (proxySlotKey && activeCartUpload?.proxySlotKeys?.has(proxySlotKey))) return null;
     lockCollectionAccount(accountKey, config.mall, account);
     run.accountKey = accountKey;
     run.proxySlotKey = proxySlotKey;
@@ -1407,11 +1564,17 @@ function acquireCollectionRetry(run, initialConfig, account) {
 /** 새 수집 작업의 설정과 잠금 키를 확정한다. */
 function prepareCollection(input) {
     const safeInput = normalizeRunInput(input);
-    if (!String(safeInput.localCredentialId || "").trim() ||
+    const mall = String(safeInput.mall || "cheonyu").trim().toLowerCase();
+    const soldOut = mall === "cheonyu" && ["changes", "restock"].includes(safeInput.collectionKind) &&
+        (safeInput.changeType || "soldOut") === "soldOut";
+    if (soldOut) {
+        for (const key of ["accountId", "accountPw", "accountName", "accountMall", "localCredentialId", "retryAccounts"]) {
+            delete safeInput[key];
+        }
+    } else if (!String(safeInput.localCredentialId || "").trim() ||
         !String(safeInput.accountId || "").trim() || !String(safeInput.accountPw || "")) {
         throw new Error("계정을 한 개 이상 등록한 뒤 수집에 사용할 등록 계정을 선택하세요.");
     }
-    const mall = String(safeInput.mall || "cheonyu").trim().toLowerCase();
     const proxyProfileInput = mall === "cheonyu"
         ? (safeInput.collectionKind ? resolveProxyProfileInput(safeInput.proxyProfileId) : resolveProxyRotationInput(safeInput.proxyProfileId))
         : {};
@@ -1573,7 +1736,113 @@ async function runOptionBarcodeCollection(input) {
     }
 }
 
-function launchCollection({ safeInput, config, openAi, accountKey, proxySlotKey }, workers, popularSurplusSnapshot) {
+function reportOliveYoungProgress(progress) {
+    const id = activeOliveYoungCollection?.id;
+    const current = runStates.get(id);
+    if (!current) return;
+
+    const { filePath, browserMode, proxyProfileName, ...update } = progress;
+    const { stage, processed = 0, total = 0, collected = 0 } = update;
+    const messages = {
+        main: "올리브영 메인 페이지에 접속하고 있습니다.",
+        ranking: "올리브영 랭킹 상품을 확인하고 있습니다.",
+        detail: `상품 상세 정보를 수집하고 있습니다. (${processed}/${total}) · ${collected}개 저장`,
+        translation: `상품 정보를 번역하고 있습니다. (${processed + 1}/${total}) · ${collected}개 저장`,
+    };
+    const elapsedMs = Date.now() - current.startedAtMs;
+    const patch = {};
+    if (stage === "main") {
+        patch.request = { ...current.request, browserMode, proxyProfileName };
+    }
+    if (filePath && !runResults.has(id)) {
+        const directory = path.dirname(filePath);
+        const files = { oliveYoungResult: filePath };
+        runResults.set(id, { directory, files });
+        patch.outputDirectory = directory;
+        patch.files = createPublicFileState(files);
+    }
+    patch.progress = {
+        ...current.progress,
+        ...update,
+        retryCount: (current.progress.retryCount || 0) + (stage === "retry" ? 1 : 0),
+        elapsedMs,
+        elapsedText: formatMs(elapsedMs),
+        message: update.message || messages[stage] || current.progress.message,
+        ...(current.status === "canceling" && { stage: current.progress.stage, message: current.progress.message }),
+    };
+    updateRunState(id, patch);
+
+    if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send(CHANNELS.oliveYoungProgress, progress);
+    }
+}
+
+function cancelOliveYoungCollection() {
+    const id = activeOliveYoungCollection?.id;
+    if (!id || !oliveYoungCollector.cancel()) return false;
+    const current = runStates.get(id);
+    updateRunState(id, {
+        status: "canceling",
+        progress: { ...current.progress, stage: "canceling", message: "올리브영 수집을 취소하고 있습니다." },
+    });
+    return true;
+}
+
+async function runOliveYoungCollection(input) {
+    if (activeOliveYoungCollection) throw new Error("올리브영 수집이 진행 중입니다.");
+    const id = createRunId();
+    const startedAtMs = Date.now();
+    const controller = new AbortController();
+    controller.signal.addEventListener("abort", cancelOliveYoungCollection, { once: true });
+    const active = { id, promise: null };
+    activeOliveYoungCollection = active;
+    activeRuns.set(id, { id, startedAtMs, controller });
+    runStates.set(id, {
+        id, status: "running", startedAtMs, finishedAtMs: null,
+        request: {
+            mall: "oliveyoung", collectionMode: "detail",
+            limit: Number.isSafeInteger(input?.limit) ? input.limit : 100,
+            requestDelayMs: Number.isSafeInteger(input?.requestDelayMs) ? input.requestDelayMs : 1000,
+        },
+        progress: { stage: "queued", message: "올리브영 수집을 준비하고 있습니다.", elapsedMs: 0, elapsedText: "0ms" },
+        summary: null, outputDirectory: "", files: createPublicFileState(), error: "",
+    });
+    emitState();
+
+    let outcome;
+    try {
+        active.promise = oliveYoungCollector.run(input);
+        const { filePath, ...summary } = await active.promise;
+        const messages = [`상품 ${summary.collected}개를 저장했습니다.`];
+        if (summary.failed) messages.push(`수집 실패 ${summary.failed}개.`);
+        if (summary.translationFailed) messages.push(`번역 실패 ${summary.translationFailed}개는 원문으로 저장했습니다.`, summary.translationError);
+        outcome = { status: "completed", summary, message: messages.filter(Boolean).join(" "), error: "" };
+        latestCompletedRunId = id;
+        return { ...summary, filePath };
+    } catch (error) {
+        const canceled = isAbortError(error);
+        outcome = canceled
+            ? { status: "canceled", message: "사용자 요청으로 올리브영 수집을 취소했습니다.", error: "" }
+            : { status: "failed", message: "올리브영 수집 작업이 실패했습니다.", error: getErrorMessage(error) };
+        throw error;
+    } finally {
+        activeOliveYoungCollection = null;
+        activeRuns.delete(id);
+        const current = runStates.get(id);
+        const finishedAtMs = Date.now();
+        const elapsedMs = finishedAtMs - startedAtMs;
+        const { message, ...patch } = outcome;
+        updateRunState(id, {
+            ...patch, finishedAtMs,
+            progress: {
+                ...current.progress, stage: patch.status, message, elapsedMs, elapsedText: formatMs(elapsedMs),
+            },
+        });
+        maybeQuitAfterWork();
+    }
+}
+
+function launchCollection({ safeInput, config, openAi, accountKey, proxySlotKey }, workers, popularSurplusSnapshot, clientSignal) {
     const id = createRunId();
     const controller = new AbortController();
     const startedAtMs = Date.now();
@@ -1622,6 +1891,13 @@ function launchCollection({ safeInput, config, openAi, accountKey, proxySlotKey 
     runStates.set(id, runState);
     emitState();
 
+    if (safeInput.collectionMode === "individual") {
+        run.individualPromise = executeIndividual(run, config, clientSignal);
+        // The renderer receives the initial state and follows stateChanged. An
+        // API request awaits the same promise until the archive write completes.
+        run.individualPromise.catch(() => {});
+        return { state: cloneForRenderer(runState), result: run.individualPromise };
+    }
     void executeCollection(run, config);
 
     return cloneForRenderer(runState);
@@ -1629,9 +1905,206 @@ function launchCollection({ safeInput, config, openAi, accountKey, proxySlotKey 
 
 /** 새 수집 작업을 시작하고 즉시 해당 실행 상태를 반환한다. */
 function startCollection(input) {
+    if (input?.collectionMode === "individual") {
+        return beginIndividual(input, "app").then(job => job.state);
+    }
     const prepared = prepareCollection(input);
     assertCollectionAvailable(prepared);
     return launchCollection(prepared);
+}
+
+function setIndividualAccountRegistry(snapshot) {
+    registeredIndividualAccounts = individualAccountRegistry(snapshot);
+    if (archiveWorkerState.message) {
+        archiveWorkerState.message = "";
+        emitState();
+    }
+}
+
+async function beginIndividual(input, source, clientSignal) {
+    try {
+        clientSignal?.throwIfAborted();
+        if (source === "app") {
+            const status = await refreshArchiveWorker();
+            if (!status.serverReady || !status.workerConnected) throw individualError("APP_BACKEND_UNAVAILABLE");
+        }
+        if (archiveWorkerClosing || quitAfterRun) throw individualError("APP_BACKEND_UNAVAILABLE");
+        const matched = source === "api" ? matchIndividualRequest(input, registeredIndividualAccounts,
+            () => ensureCredentialStore().getProxies()) : null;
+        const safeInput = { ...normalizeRunInput(matched?.input || input), source, collectionMode: "individual", executionOptions: { runMode: "once" } };
+        const config = prepareIndividual(safeInput, id => resolveProxyProfileInput(id, matched?.profile), selectedOutputRoot);
+        if (matched) {
+            const sanitizeLabel = createSanitizer([config.accountId, config.accountPw, matched.profile?.server,
+                matched.profile?.username, matched.profile?.password]);
+            safeInput.accountName = sanitizeLabel(safeInput.accountName || "");
+            config.proxyProfileName = sanitizeLabel(config.proxyProfileName || "");
+            delete safeInput.accountId;
+            delete safeInput.accountPw;
+        }
+        const prepared = { safeInput, config, accountKey: createCollectionAccountKey(config, safeInput),
+            proxySlotKey: createProxySlotLockKey(config) };
+        try {
+            assertCollectionAvailable(prepared);
+        } catch {
+            throw individualError("APP_COLLECTION_BUSY");
+        }
+        if (Array.from(activeRuns.values()).some(run => run.safeInput?.collectionMode === "individual" &&
+            run.safeInput.mall === config.mall)) throw individualError("APP_COLLECTION_BUSY");
+        archiveWorkerState.message = "";
+        return launchCollection(prepared, undefined, undefined, clientSignal);
+    } catch (error) {
+        const safe = publicIndividualError(error);
+        archiveWorkerState.message = `${source === "api" ? "API 요청" : "개별수집"} · ${safe.message}`;
+        emitState();
+        throw safe;
+    }
+}
+
+async function executeIndividual(run, config, clientSignal) {
+    const signal = clientSignal ? AbortSignal.any([run.controller.signal, clientSignal]) : run.controller.signal;
+    const secrets = [config.accountId, config.accountPw, config.proxy?.username, config.proxy?.password];
+    const sanitize = createSanitizer(secrets);
+    const diagnostics = createCollectionDiagnostics({
+        directory: path.join(environmentInfo.userDataDir, "collection-diagnostics"), runId: run.id, secrets,
+    });
+    let lastStage = "queued";
+    let imageVerification;
+    try {
+        const product = await diagnostics.run(() => collectIndividual(run, config, { signal, onProgress: progress => {
+            const { stage, message } = progress;
+            lastStage = stage;
+            if (progress.imageVerification) imageVerification = progress.imageVerification;
+            updateRunProgress(run.id, { stage, message: sanitize(message) });
+        } }));
+        let imageResultState;
+        let imageReviewSaveError = false;
+        if (imageVerification?.issues.length) {
+            try {
+                const directory = path.join(config.baseOutDir, config.mall, run.id);
+                const files = { imageReview: path.join(directory, "image-review.json") };
+                await writeJsonAtomically(files.imageReview, { site: config.mall, productId: product.id, ...imageVerification });
+                runResults.set(run.id, { directory, files });
+                imageResultState = { outputDirectory: directory, files: createPublicFileState(files) };
+            } catch (error) {
+                imageReviewSaveError = true;
+                diagnostics.record("image-review.save-failed", { error });
+            }
+        }
+        const finishedAtMs = Date.now();
+        const summary = { product, collectedProductCount: 1, imageVerification, imageReviewSaveError };
+        updateRunState(run.id, { status: "completed", finishedAtMs, summary, ...imageResultState,
+            progress: { stage: "completed", message: "상품을 확인하고 아카이브를 갱신했습니다.",
+                elapsedMs: finishedAtMs - run.startedAtMs, elapsedText: formatMs(finishedAtMs - run.startedAtMs) } });
+        return product;
+    } catch (error) {
+        const finishedAtMs = Date.now();
+        const canceled = signal.aborted && error.code !== "CART_CLEANUP_INCOMPLETE";
+        const safe = publicIndividualError(error);
+        diagnostics.record("individual-collection-failed", { site: config.mall, productId: run.safeInput.productId,
+            kind: run.safeInput.collectKind, lastStage, error });
+        safe.lastStage = lastStage;
+        const message = canceled ? "개별수집 요청을 취소했습니다." : safe.message;
+        updateRunState(run.id, { status: canceled ? "canceled" : "failed", finishedAtMs, error: canceled ? "" : message,
+            diagnosticLogPath: diagnostics.filePath,
+            failure: canceled ? null : { code: safe.code, message, lastStage, stopAutoRepeat: true },
+            progress: { stage: canceled ? "canceled" : "failed", message,
+                elapsedMs: finishedAtMs - run.startedAtMs, elapsedText: formatMs(finishedAtMs - run.startedAtMs) } });
+        throw safe;
+    } finally {
+        await diagnostics.flush();
+        if (diagnostics.error) updateRunState(run.id, { diagnosticLogError: "진단 기록 파일을 저장하지 못했습니다." });
+        releaseCollectionLease(run);
+        activeRuns.delete(run.id);
+        emitState();
+        maybeQuitAfterWork();
+    }
+}
+
+async function runDesktopRequest({ site, id, kind, account, proxy, signal }) {
+    const job = await beginIndividual({ site, id, kind, account, proxy }, "api", signal);
+    return job.result;
+}
+
+function setShippingAutoSend(enabled) {
+    if (!shippingScheduler || !productUploadScheduler || archiveWorkerClosing) {
+        throw Object.assign(new Error("운송정보 전송기가 준비되지 않았습니다."), { code: "APP_SHIPPING_UNAVAILABLE" });
+    }
+    return shippingScheduler.setEnabled(enabled);
+}
+
+async function requestDesktopAutoSignup(channel, input, { signal } = {}) {
+    const contents = mainWindow?.webContents;
+    if (!contents || contents.isDestroyed() || contents.getURL() !== APP_URL) {
+        throw new Error("자동생성 화면에 연결할 수 없습니다.");
+    }
+
+    const timeout = AbortSignal.timeout(2000);
+    const deadline = signal ? AbortSignal.any([signal, timeout]) : timeout;
+    deadline.throwIfAborted();
+
+    const { port1, port2 } = new MessageChannelMain();
+    const { promise, resolve, reject } = Promise.withResolvers();
+    const abort = () => reject(deadline.reason);
+    const unavailable = () => reject(new Error("자동생성 화면의 응답을 받지 못했습니다."));
+
+    deadline.addEventListener("abort", abort, { once: true });
+    port1.once("message", ({ data }) => resolve(data));
+    port1.once("close", unavailable);
+    port1.start();
+    try {
+        contents.postMessage(channel, input, [port2]);
+        return await promise;
+    } finally {
+        deadline.removeEventListener("abort", abort);
+        port1.removeListener("close", unavailable);
+        port1.close();
+    }
+}
+
+function refreshArchiveWorker() {
+    if (archiveWorkerClosing) return Promise.resolve({ serverReady: false, workerConnected: false });
+    if (!archiveWorkerRefresh) {
+        archiveWorkerRefresh = (async () => {
+            let status;
+            try {
+                desktopWorker ||= await startDesktopWorker({
+                    collectProduct: runDesktopRequest,
+                    shipping: {
+                        setAutoSend: setShippingAutoSend,
+                        collectAndSend: options => shippingScheduler.collectAndSend(options),
+                    },
+                    startAutoSignup: (input, options) => requestDesktopAutoSignup(CHANNELS.startAutoSignup, input, options),
+                    stopAutoSignup: async options => {
+                        const confirmed = await requestDesktopAutoSignup(CHANNELS.stopAutoSignup, null, options);
+                        if (confirmed !== true) throw new Error("자동생성 중지를 확인할 수 없습니다.");
+                    },
+                    addTranslationRule: async (input, options) => {
+                        const { rule, reapplied, retranslation } = await addProductTranslationRule(input, options);
+                        return { rule, reapplied, retranslation };
+                    },
+                });
+                status = await desktopWorker.getStatus();
+            } catch {
+                const backend = await getArchiveApiStatus().catch(() => ({}));
+                status = { serverReady: Boolean(backend.serverReady), workerConnected: false };
+            }
+            if (status.serverReady !== archiveWorkerState.serverReady || status.workerConnected !== archiveWorkerState.workerConnected) {
+                Object.assign(archiveWorkerState, { serverReady: status.serverReady, workerConnected: status.workerConnected });
+                emitState();
+            }
+            return archiveWorkerState;
+        })().finally(() => { archiveWorkerRefresh = null; });
+    }
+    return archiveWorkerRefresh;
+}
+
+async function stopArchiveWorker() {
+    archiveWorkerClosing = true;
+    clearInterval(archiveWorkerPoll);
+    const pending = Array.from(activeRuns.values()).filter(run => run.individualPromise);
+    for (const run of pending) run.controller.abort();
+    await archiveWorkerRefresh;
+    await Promise.allSettled([desktopWorker?.close(), ...pending.map(run => run.individualPromise)]);
 }
 
 /** 선택 계정과 작업 범위를 모두 검증한 뒤 실행을 등록한다. */
@@ -1644,13 +2117,24 @@ function startCollectionBatch(inputs) {
     let first;
     const preparedRuns = inputs.map((input, index) => {
         const prepared = prepareCollection(input);
-        const { safeInput, config, accountKey, proxySlotKey } = prepared;
+        const { safeInput, config, accountKey } = prepared;
         first ??= config;
+        const sharesDataImpulse = index > 0 && first.collectionKind === "changes" && !first.saleStatusOnly &&
+            [first.proxyProvider, config.proxyProvider].includes("dataimpulse");
+        if (sharesDataImpulse) {
+            if (config.proxyProvider !== first.proxyProvider || config.proxyProfileId !== first.proxyProfileId) {
+                throw new Error("한 상품변동 작업에 참여하는 계정은 같은 DataImpulse 프록시를 선택하세요.");
+            }
+            config.proxy = first.proxy;
+            prepared.proxySlotKey = createProxySlotLockKey(config);
+        }
+        const { proxySlotKey } = prepared;
         if (first.collectionKind === "changes") {
             if (config.collectionKind !== "changes" || config.changeType !== first.changeType ||
                 config.headless !== first.headless || config.blockImages !== first.blockImages) {
                 throw new Error("상품변동 계정은 같은 수집 유형과 브라우저 설정을 사용해야 합니다.");
             }
+            if (first.saleStatusOnly) return prepared;
         } else if (config.collectionKind !== "inventory" || config.inventoryBest !== "popular" ||
             config.inventoryProductLimit !== first.inventoryProductLimit ||
             config.inventoryProductOffset !== index * first.inventoryProductLimit) {
@@ -1662,7 +2146,7 @@ function startCollectionBatch(inputs) {
             const accountLabel = formatAccountLabel(config.mall, safeInput.accountName, config.accountId);
             throw new Error(`${accountLabel}이 중복 선택되었습니다.`);
         }
-        if (proxySlotKey && proxySlotKeys.has(proxySlotKey)) {
+        if (proxySlotKey && proxySlotKeys.has(proxySlotKey) && !sharesDataImpulse) {
             throw new Error("계정별 프록시 세션을 확보하지 못했습니다.");
         }
         assertCollectionAvailable(prepared);
@@ -1670,6 +2154,11 @@ function startCollectionBatch(inputs) {
         if (proxySlotKey) proxySlotKeys.add(proxySlotKey);
         return prepared;
     });
+    if (first.saleStatusOnly) {
+        // Saved account-based requests represent one public catalog scan.
+        assertCollectionAvailable(preparedRuns[0]);
+        return [launchCollection(preparedRuns[0])];
+    }
     if (first.collectionKind === "changes") return [launchCollection(preparedRuns[0], preparedRuns)];
     // All shards and retries read the same starting observations.
     const popularSurplusSnapshot = first.excludePreviousSurplusStock ? readPopularSurplus() : undefined;
@@ -1683,17 +2172,19 @@ function cancelCollection(payload) {
     const requestedRunId = String(
         typeof payload === "string" ? payload : payload?.runId || "",
     ).trim();
-    const fallbackRun =
-        Array.from(activeRuns.values()).sort(
-            (a, b) => b.startedAtMs - a.startedAtMs,
-        )[0] || null;
-    const run = activeRuns.get(requestedRunId) || fallbackRun;
-
-    if (!run) {
+    const run = requestedRunId ? activeRuns.get(requestedRunId) : Array.from(activeRuns.values())
+        .filter(candidate => runStates.get(candidate.id)?.status === "running")
+        .sort((a, b) => b.startedAtMs - a.startedAtMs)[0];
+    const current = run && runStates.get(run.id);
+    // Files can be complete while the upload notification or final diagnostic flush is still pending.
+    if (current?.status !== "running") {
         return cloneForRenderer(createPublicApplicationState());
     }
 
-    const current = runStates.get(run.id);
+    if (run.id === activeOliveYoungCollection?.id) {
+        cancelOliveYoungCollection();
+        return cloneForRenderer(createPublicApplicationState());
+    }
 
     updateRunState(run.id, {
         status: "canceling",
@@ -1860,12 +2351,13 @@ function getResultFile(fileType, runId = "") {
     };
 }
 
-/** 실행별 결과 CSV를 사용자가 선택한 경로로 복사한다. */
+/** 실행별 결과 파일을 사용자가 선택한 경로로 복사한다. */
 async function saveResultFile(payload) {
     const { filePath, metadata } = getResultFile(
         payload?.fileType,
         payload?.runId,
     );
+    const extension = path.extname(metadata.defaultName).slice(1);
 
     const result = await dialog.showSaveDialog(mainWindow, {
         title: `${metadata.label} 저장`,
@@ -1876,8 +2368,8 @@ async function saveResultFile(payload) {
         buttonLabel: "저장",
         filters: [
             {
-                name: "CSV",
-                extensions: ["csv"],
+                name: extension.toUpperCase(),
+                extensions: [extension],
             },
         ],
     });
@@ -1926,6 +2418,8 @@ function registerRendererProtocol() {
 
 /** 앱에 필요한 IPC 채널을 한 번 등록한다. */
 function registerIpcHandlers() {
+    registerIpcHandler(CHANNELS.collectOliveYoung, runOliveYoungCollection);
+    registerIpcHandler(CHANNELS.cancelOliveYoung, cancelOliveYoungCollection);
     registerIpcHandler(CHANNELS.collectCommerce, (input) => commerceCollector.run(input));
     registerIpcHandler(CHANNELS.openCommerceDirectory, async () => {
         const directory = commerceDirectory();
@@ -1946,6 +2440,8 @@ function registerIpcHandlers() {
     });
     registerIpcHandler(CHANNELS.testConnection, (input) => connectionTester.run(input));
     registerIpcHandler(CHANNELS.openBrowserTest, input => browserTester.open(input));
+    registerIpcHandler(CHANNELS.sendGmailTest, sendGmailTest);
+    registerIpcHandler(CHANNELS.openGoogleSignup, () => shell.openExternal("https://accounts.google.com/signup"));
     registerIpcHandler(CHANNELS.testProductHtml, (input) => htmlProductTester.run(input));
     registerIpcHandler(CHANNELS.runOptionBarcodeCollection, runOptionBarcodeCollection);
     registerIpcHandler(CHANNELS.cancelOptionBarcodeCollection, () => {
@@ -1993,6 +2489,8 @@ function registerIpcHandlers() {
         settingsDirectory: environmentInfo.userDataDir,
         userEnvPath: environmentInfo.userEnvPath,
         loadedEnvFiles: environmentInfo.loadedPaths,
+        cheonyuRequestLimits: getCheonyuRequestLimits(),
+        cheonyuRequestLimitBounds: CHEONYU_REQUEST_LIMIT_BOUNDS,
     }));
 
     registerIpcHandler(CHANNELS.getState, () =>
@@ -2006,7 +2504,7 @@ function registerIpcHandlers() {
     for (const method of ["saveShippingAccount", "deleteShippingAccount", "selectShippingAccount"]) {
         registerIpcHandler(CHANNELS[method], (payload) => {
             if (shippingScheduler?.getState().running) {
-                throw new Error("현재 자동 전송이 진행 중입니다. 완료 후 운송장 계정을 변경하세요.");
+                throw new Error("운송정보 작업이 진행 중입니다. 완료 후 운송장 계정을 변경하세요.");
             }
             return ensureCredentialStore()[method](
                 method === "saveShippingAccount" ? payload : payload?.id,
@@ -2021,6 +2519,7 @@ function registerIpcHandlers() {
     registerIpcHandler(CHANNELS.saveUploadApiSettings, (payload) =>
         saveUploadApiSettings(payload),
     );
+    registerIpcHandler(CHANNELS.saveCheonyuRequestLimits, saveCheonyuRequestLimits);
 
     registerIpcHandler(CHANNELS.sendTestNotification, () =>
         sendTestNotification({ appVersion: app.getVersion() }),
@@ -2061,10 +2560,18 @@ function registerIpcHandlers() {
         ensureCredentialStore().deleteOpenAiKey(payload?.id),
     );
 
+    registerIpcHandler(CHANNELS.listTranslationRules, () => listTranslationRules());
+    registerIpcHandler(CHANNELS.addTranslationRule, addProductTranslationRule);
+    registerIpcHandler(CHANNELS.deleteTranslationRule, payload => manageTranslationRule(async () => {
+        await deleteTranslationRule(payload?.id);
+        return listTranslationRules();
+    }));
+
     registerIpcHandler(CHANNELS.start, (input) =>
         startCollection(input),
     );
     registerIpcHandler(CHANNELS.startBatch, startCollectionBatch);
+    registerIpcHandler(CHANNELS.setIndividualAccountRegistry, setIndividualAccountRegistry);
 
     registerIpcHandler(CHANNELS.cancel, (payload) =>
         cancelCollection(payload),
@@ -2092,9 +2599,7 @@ function registerIpcHandlers() {
                 );
             }
 
-            return shippingScheduler.setEnabled(
-                payload?.enabled === true,
-            );
+            return setShippingAutoSend(payload?.enabled === true);
         },
     );
 
@@ -2264,13 +2769,15 @@ function createMainWindow() {
         mainWindow.show();
     });
 
+    mainWindow.webContents.on("render-process-gone", () => { registeredIndividualAccounts = null; });
     mainWindow.on("closed", () => {
+        registeredIndividualAccounts = null;
         mainWindow = null;
     });
 
     mainWindow.on("close", (event) => {
         if (
-            (activeRuns.size === 0 && !activeCartUpload && !activeOptionBarcodeCollection) ||
+            (activeRuns.size === 0 && !activeCartUpload && !activeOptionBarcodeCollection && !activeOliveYoungCollection) ||
             allowImmediateQuit
         ) {
             return;
@@ -2341,8 +2848,8 @@ async function bootstrap() {
     }, RESULT_UPLOAD_LOG_CLEANUP_INTERVAL_MS);
     collectionUploadLogCleanupTimer.unref();
 
-    environmentInfo = loadEnvironment(app);
     loadUploadApiSettings();
+    await loadCheonyuRequestLimits();
 
     credentialStore = createCredentialStore({
         safeStorage,
@@ -2368,6 +2875,9 @@ async function bootstrap() {
                 "kse-profile",
             ),
             getAccount: () => ensureCredentialStore().getSelectedShippingAccount(),
+            enqueue: records => productUploadScheduler.notifyShippingRecords(records),
+            sendOnce: (records, options) => productUploadScheduler.sendShippingRecordsOnce(records, options),
+            onEnabledChanged: enabled => productUploadScheduler.setShippingEnabled(enabled),
 
             onStateChanged: () => {
                 emitState();
@@ -2380,13 +2890,20 @@ async function bootstrap() {
     });
 
     wonToYenRateScheduler =
-        createWonToYenRateScheduler();
+        createWonToYenRateScheduler({
+            onArchiveSaved: records => productUploadScheduler.notifyExchangeRates(records),
+        });
 
+    await initializeProductArchives().catch(error => console.error("[PRODUCT ARCHIVE]", error));
+    await initializeShippingArchive().catch(error => console.error("[SHIPPING ARCHIVE]", error));
+    await productUploadScheduler.start();
     registerRendererProtocol();
     registerIpcHandlers();
     createMainWindow();
+    void refreshArchiveWorker();
+    archiveWorkerPoll = setInterval(() => void refreshArchiveWorker(), 5_000);
+    archiveWorkerPoll.unref();
 
-    await productUploadScheduler.start();
     shippingScheduler.start();
     wonToYenRateScheduler.start();
 }
@@ -2449,8 +2966,11 @@ if (isSquirrelStartup) {
             if (browserTestShutdownStarted) return;
             browserTestShutdownStarted = true;
             testAccountSignupShutdown.abort();
+            translationRuleShutdown.abort();
             const optionBarcodeCollection = activeOptionBarcodeCollection;
             optionBarcodeCollection?.controller.abort();
+            const oliveYoungCollection = activeOliveYoungCollection?.promise;
+            cancelOliveYoungCollection();
             void commerceCollector.close().catch(() => {});
             void brandCollector.close().catch(() => {});
             void connectionTester.close();
@@ -2459,7 +2979,10 @@ if (isSquirrelStartup) {
             shippingScheduler?.stop();
             productUploadScheduler?.stop();
             wonToYenRateScheduler?.stop();
-            void Promise.allSettled([browserTester.close(), optionBarcodeCollection?.promise]).then(() => {
+            void Promise.allSettled([
+                stopArchiveWorker(), browserTester.close(), optionBarcodeCollection?.promise, oliveYoungCollection,
+                activeTranslationRuleOperation,
+            ]).then(() => {
                 browserTestShutdownComplete = true;
                 app.quit();
             });

@@ -321,6 +321,10 @@ function resolveOutputDir(
   return path.resolve(defaultOutputDir);
 }
 
+function canUseAccountForMall(accountMall, mall) {
+  return accountMall == null || accountMall === "" || accountMall === mall;
+}
+
 function resolveRunConfig(
   input = {},
   env = process.env,
@@ -333,6 +337,7 @@ function resolveRunConfig(
   if (!MALLS[mall]) throw new Error(`지원하지 않는 쇼핑몰입니다: ${mall}`);
 
   const mallInfo = MALLS[mall];
+  const accountMall = input.accountMall ?? "";
   const category = normalizeCategory(
     resolveCategoryValue(input, mallInfo),
     mall,
@@ -385,7 +390,11 @@ function resolveRunConfig(
   const changeType = collectionKind === "changes" ? String(input.changeType || "soldOut") : "";
   if (changeType && !["soldOut", "restock30", "restock90"].includes(changeType)) throw new Error("상품 변동 세부항목을 선택하세요.");
   const saleStatusOnly = changeType === "soldOut";
-  const anonymousCollection = ["initial", "longTerm", "newProducts"].includes(collectionKind);
+  const publicDetailCollection = ["initial", "longTerm", "newProducts"].includes(collectionKind);
+  const anonymousCollection = saleStatusOnly || publicDetailCollection;
+  if (!saleStatusOnly && !canUseAccountForMall(accountMall, mall)) {
+    throw new Error(`공통 또는 ${mallInfo.label} 전용 계정을 선택하세요.`);
+  }
   const newProductOptionAccount = collectionKind === "newProducts" && Boolean(accountId && accountPw);
   const newProductScope = collectionKind === "newProducts" ? String(input.newProductScope || "recentMonths") : "";
   if (newProductScope && !["recentMonths", "productIds"].includes(newProductScope)) {
@@ -415,7 +424,7 @@ function resolveRunConfig(
     }
   }
   const collectionMode = String(
-    collectionKind ? (anonymousCollection ? "detail" : "general") :
+    collectionKind ? (publicDetailCollection ? "detail" : "general") :
       pickValue(input, "collectionMode", env, "COLLECTION_MODE", "general"),
   )
     .trim()
@@ -486,11 +495,14 @@ function resolveRunConfig(
   }
 
   const cheonyuProxy = resolveCheonyuProxy(input, env, mall);
-  const { inferProxyProvider, createCollectionProxy } = require("./utils/collection-proxy");
-  const proxyProvider = input.cheonyuProxyProvider || inferProxyProvider(cheonyuProxy.proxy?.server);
-  const proxy = collectionKind
-    ? createCollectionProxy(cheonyuProxy.proxy, !anonymousCollection, proxyProvider)
-    : cheonyuProxy.proxy;
+  const { inferProxyProvider, createCollectionProxy, ensureDataImpulseTaskProxy, isDataImpulseTaskProxy } = require("./utils/collection-proxy");
+  const taskProxy = input.cheonyuProxyProvider === "decodo" ? cheonyuProxy.proxy
+    : ensureDataImpulseTaskProxy(cheonyuProxy.proxy, input.cheonyuProxyProvider);
+  const fixedProxy = isDataImpulseTaskProxy(taskProxy);
+  const proxyProvider = fixedProxy ? "dataimpulse" : input.cheonyuProxyProvider || inferProxyProvider(cheonyuProxy.proxy?.server);
+  const proxy = collectionKind && !fixedProxy
+    ? createCollectionProxy(cheonyuProxy.proxy, !publicDetailCollection, proxyProvider)
+    : taskProxy;
 
   return {
     mall,
@@ -500,8 +512,9 @@ function resolveRunConfig(
     category: inventoryOnly || collectionKind === "newProducts" ? "ALL" : category,
     accountId: keepAccount ? accountId : "",
     accountPw: keepAccount ? accountPw : "",
+    accountMall: saleStatusOnly ? "" : accountMall,
     accountName: keepAccount ? String(input.accountName || "") : "비로그인",
-    localCredentialId: String(input.localCredentialId || "").trim(),
+    localCredentialId: saleStatusOnly ? "" : String(input.localCredentialId || "").trim(),
     collectionKind,
     anonymousCollection,
     newProductOptionAccount,
@@ -601,7 +614,8 @@ function resolveRunConfig(
     proxyProfileId: cheonyuProxy.proxyProfileId || "",
     proxyProfileName: cheonyuProxy.proxyProfileName || "",
     proxy,
-    proxyRotation: collectionKind ? [] : resolveCheonyuProxyRotation(input, mall),
+    proxyRotation: collectionKind || fixedProxy ? [] : resolveCheonyuProxyRotation(input, mall)
+      .filter(profile => inferProxyProvider(profile.proxy.server) !== "dataimpulse"),
     baseOutDir: resolveOutputDir(input, env, defaultOutputDir),
   };
 }
@@ -708,6 +722,7 @@ module.exports = {
   DETAIL_COLLECTION_MAX_PAGES,
   DEFAULT_OPENAI_MODEL,
   MALLS,
+  canUseAccountForMall,
   getPublicDefaults,
   normalizeCategory,
   normalizeProxyCredentials,

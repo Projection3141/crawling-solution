@@ -2,34 +2,25 @@
 // 목적: 버전별 상품 아카이브를 읽고 이관·병합·저장하며 전송 및 번역용 목록으로 변환한다.
 
 const fs = require("node:fs/promises");
-const os = require("node:os");
 const path = require("node:path");
-const { randomUUID } = require("node:crypto");
-const { version: PACKAGE_VERSION } = require("../../package.json");
+const { ARCHIVE_DIRECTORY, ARCHIVE_VERSION, ARCHIVE_PATH, COLLECTION_ARCHIVE_PATHS,
+  collectionArchivePaths, ensureArchiveLayout, previousArchiveFiles } = require("./archive-layout");
+const { writeJsonAtomically } = require("./detail-checkpoint");
+const { createArchiveLock } = require("./archive-lock");
+const { normalizeStockStatus } = require("./inventory");
 const { normalizeWhitespace: normalizeText } = require("./common");
 const {
   convertWonToYen,
 } = require("../../translate/convert");
+const { matchesTranslationRule } = require("../../translate/rules");
 
 const LEGACY_ARCHIVE_PATH = path.resolve(
   __dirname,
   "../../translate/archive.json",
 );
-const ARCHIVE_VERSION = normalizeArchiveVersion(
-  process.env.PRODUCT_ARCHIVE_VERSION || PACKAGE_VERSION,
-);
-const ARCHIVE_DIRECTORY = path.resolve(
-  process.env.PRODUCT_ARCHIVE_DIRECTORY ||
-    path.join(os.homedir(), "MallCollector", "archive"),
-);
-const ARCHIVE_PATH = path.join(
-  ARCHIVE_DIRECTORY,
-  `v${ARCHIVE_VERSION}_archive.json`,
-);
-const VERSIONED_ARCHIVE_FILE_PATTERN =
-  /^v(\d+\.\d+\.\d+)_archive\.json$/i;
-
-let archiveQueue = Promise.resolve();
+const runWithArchiveLock = createArchiveLock(ARCHIVE_DIRECTORY);
+let lookupSnapshot;
+let previousCollectionsReady = false;
 
 const { createProduct, PRODUCT_FIELDS, getProductSourceMall, getProductArchiveKey, normalizeProductTimestamp, normalizeProductCategory, normalizeCategoryId, normalizeProductSpecial, applyProductSkus } = require("./product-schema");
 
@@ -87,20 +78,12 @@ const TRANSLATION_FIELDS = new Set([
   "nameKo",
   "nameJa",
   "nameEn",
+  "descriptionKo",
+  "descriptionJa",
+  "descriptionEn",
 ]);
 
-/** 앱 릴리즈 버전을 버전별 archive 파일명에 사용할 형식으로 정규화한다. */
-function normalizeArchiveVersion(value) {
-  const matched = String(value || "")
-    .trim()
-    .match(/^v?(\d+)\.(\d+)\.(\d+)(?:[-+].*)?$/i);
-
-  if (!matched) {
-    throw new Error(`아카이브 버전 형식이 올바르지 않습니다: ${value}`);
-  }
-
-  return matched.slice(1, 4).map(Number).join(".");
-}
+const IMAGE_FIELDS = new Set(["thumbnailUrl", "imageUrls", "descriptionImageUrls"]);
 
 /** JSON에 저장 가능한 값으로 깊은 복사한다. */
 function cloneJson(value) {
@@ -119,6 +102,56 @@ function isSameJson(left, right) {
 /** 빈 문자열이 아닌 값인지 확인한다. */
 function hasText(value) {
   return normalizeText(value) !== "";
+}
+
+function trimTranslationText(value) {
+  return typeof value === "string" ? value.trim() : "";
+}
+
+const SPEC_TRANSLATION_FIELDS = ["labelJa", "valueJa", "labelEn", "valueEn"];
+
+function localizedSpecSource(spec) {
+  return { labelKo: trimTranslationText(spec?.labelKo), valueKo: trimTranslationText(spec?.valueKo) };
+}
+
+function preserveObservedSpecTranslations(observed, existing) {
+  if (!Array.isArray(observed) || !Array.isArray(existing)) return observed;
+  const specKey = ({ labelKo, valueKo }) => labelKo ? `label:${labelKo}` : valueKo ? `value:${valueKo}` : "";
+  const previousBySource = new Map(existing.map(spec => [specKey(localizedSpecSource(spec)), spec])
+    .filter(([key]) => key));
+  if (!previousBySource.size) return observed;
+
+  return observed.map(spec => {
+    const source = localizedSpecSource(spec);
+    const previous = previousBySource.get(specKey(source));
+    if (!previous) return spec;
+    const result = { ...spec };
+    const sameValue = localizedSpecSource(previous).valueKo === source.valueKo;
+    for (const field of SPEC_TRANSLATION_FIELDS) {
+      if (field.startsWith("value") && !sameValue) continue;
+      if (trimTranslationText(previous[field])) result[field] = previous[field];
+    }
+    return result;
+  });
+}
+
+function mergeSpecTranslations(existing, translated) {
+  const specs = Array.isArray(existing) ? [...existing] : [];
+  for (const spec of translated) {
+    const source = localizedSpecSource(spec);
+    if (!source.labelKo && !source.valueKo) continue;
+    const fields = Object.fromEntries(SPEC_TRANSLATION_FIELDS.map(field => [field, trimTranslationText(spec[field])])
+      .filter(([, value]) => value));
+    if (!Object.keys(fields).length) continue;
+
+    const index = specs.findIndex(row => isSameJson(localizedSpecSource(row), source));
+    if (index >= 0) {
+      specs[index] = { ...specs[index], ...fields };
+    } else if (!source.labelKo || !specs.some(row => localizedSpecSource(row).labelKo === source.labelKo)) {
+      specs.push({ ...spec, ...fields });
+    }
+  }
+  return specs;
 }
 
 /** 비어 있지 않은 배열인지 확인한다. */
@@ -237,7 +270,7 @@ function normalizeIncomingOption(option = {}) {
 
 /** 옵션 배열 또는 옵션 key 객체를 optionId key 객체로 변환한다. */
 function normalizeOptions(options) {
-  const result = {};
+  const result = Object.create(null);
   const sourceOptions = Array.isArray(options)
     ? options
     : options && typeof options === "object"
@@ -374,19 +407,6 @@ function normalizeArchiveDocument(value) {
   return { products, mallNames: [...mallNames] };
 }
 
-/** 두 릴리즈 버전을 숫자 단위로 비교한다. */
-function compareArchiveVersions(left, right) {
-  const leftParts = normalizeArchiveVersion(left).split(".").map(Number);
-  const rightParts = normalizeArchiveVersion(right).split(".").map(Number);
-
-  for (let index = 0; index < 3; index += 1) {
-    if (leftParts[index] !== rightParts[index]) {
-      return leftParts[index] - rightParts[index];
-    }
-  }
-
-  return 0;
-}
 
 /** 파일 존재 여부만 확인한다. */
 async function archiveFileExists(filePath) {
@@ -399,94 +419,87 @@ async function archiveFileExists(filePath) {
   }
 }
 
-/** 지정한 archive 파일을 현재 릴리즈 스키마로 정규화해 읽는다. */
-async function readArchiveFileUnlocked(filePath) {
+async function readArchiveJson(filePath) {
   const text = await fs.readFile(filePath, "utf8");
-  const normalizedText = text.replace(/^\uFEFF/, "").trim();
-
-  const value = normalizedText ? JSON.parse(normalizedText) : [];
-  const archive = normalizeArchiveDocument(value);
-  // 현재 파일의 형식을 바꾸는 경우에만 최초 저장 전 원본을 백업한다.
-  archive.needsGroupedMigration = filePath === ARCHIVE_PATH && !isGroupedArchive(value);
-  return archive;
-}
-
-/** 현재 버전보다 낮은 가장 최신 archive 또는 기존 단일 archive를 찾는다. */
-async function findArchiveMigrationSourceUnlocked() {
-  let entries = [];
-
-  try {
-    entries = await fs.readdir(ARCHIVE_DIRECTORY, {
-      withFileTypes: true,
-    });
-  } catch (error) {
-    if (error?.code === "ENOENT") return null;
-    throw error;
-  }
-
-  const previousVersions = entries
-    .filter((entry) => entry.isFile())
-    .map((entry) => ({
-      entry,
-      matched: entry.name.match(VERSIONED_ARCHIVE_FILE_PATTERN),
-    }))
-    .filter(({ matched }) =>
-      matched && compareArchiveVersions(matched[1], ARCHIVE_VERSION) < 0,
-    )
-    .map(({ entry, matched }) => ({
-      version: normalizeArchiveVersion(matched[1]),
-      filePath: path.join(ARCHIVE_DIRECTORY, entry.name),
-    }))
-    .sort((left, right) =>
-      compareArchiveVersions(right.version, left.version),
-    );
-
-  if (previousVersions.length > 0) {
-    return previousVersions[0];
-  }
-
-  if (await archiveFileExists(LEGACY_ARCHIVE_PATH)) {
-    return {
-      version: "legacy",
-      filePath: LEGACY_ARCHIVE_PATH,
-    };
-  }
-
-  return null;
+  return JSON.parse(text.replace(/^\uFEFF/, "").trim() || "[]");
 }
 
 /** 현재 릴리즈 archive가 없으면 직전 archive를 현재 스키마로 이전한다. */
 async function ensureVersionArchiveUnlocked() {
+  await ensureArchiveLayout();
+  if (!previousCollectionsReady) {
+    for (const file of await previousArchiveFiles(ARCHIVE_PATH)) await ensureCollectionArchivesUnlocked(file);
+    previousCollectionsReady = true;
+  }
   if (await archiveFileExists(ARCHIVE_PATH)) return;
 
-  const migrationSource = await findArchiveMigrationSourceUnlocked();
-  const archive = migrationSource
-    ? await readArchiveFileUnlocked(migrationSource.filePath)
-    : normalizeArchiveDocument([]);
-
-  await writeArchiveUnlocked(archive);
+  const [previous] = await previousArchiveFiles(ARCHIVE_PATH);
+  const migrationSource = previous || (await archiveFileExists(LEGACY_ARCHIVE_PATH) ? LEGACY_ARCHIVE_PATH : null);
+  const value = migrationSource ? await readArchiveJson(migrationSource) : { cheonyu: [], ccdome: [] };
+  await writeJsonAtomically(ARCHIVE_PATH, value);
 
   console.log(
     `[ARCHIVE] v${ARCHIVE_VERSION} 초기화 완료`,
     migrationSource
-      ? { migratedFrom: migrationSource.filePath, archivePath: ARCHIVE_PATH }
+      ? { migratedFrom: migrationSource, archivePath: ARCHIVE_PATH }
       : { archivePath: ARCHIVE_PATH },
   );
 }
 
-/** 현재 릴리즈 archive를 잠금 없이 읽는다. */
-async function readArchiveUnlocked() {
+async function readArchiveGroupsUnlocked() {
   await ensureVersionArchiveUnlocked();
-  return readArchiveFileUnlocked(ARCHIVE_PATH);
+  await ensureCollectionArchivesUnlocked();
+  return readArchiveJson(ARCHIVE_PATH);
 }
 
-/** archive 작업을 순차 실행한다. */
-function runWithArchiveLock(task) {
-  const queued = archiveQueue.then(task);
+async function readArchiveUnlocked() {
+  const value = await readArchiveGroupsUnlocked();
+  const archive = normalizeArchiveDocument(value);
+  archive.needsGroupedMigration = !isGroupedArchive(value);
+  return archive;
+}
 
-  archiveQueue = queued.catch(() => undefined);
+function readProductArchiveGroups() {
+  return runWithArchiveLock(readArchiveGroupsUnlocked);
+}
 
-  return queued;
+async function saveCollectionArchives(grouped, malls, paths) {
+  for (const mall of malls) {
+    await writeJsonAtomically(paths[mall], grouped[mall] || []);
+  }
+}
+
+// 통합 파일이 기준이다. 저장이 중단되었거나 이전 버전에서 처음 실행하면 같은 내용으로 복구한다.
+async function ensureCollectionArchivesUnlocked(archivePath = ARCHIVE_PATH) {
+  const collectionSyncMarker = `${archivePath}.sync`;
+  const paths = collectionArchivePaths(path.dirname(archivePath));
+  const interrupted = await archiveFileExists(collectionSyncMarker);
+  const sourceStat = await fs.stat(archivePath);
+  const malls = [];
+  for (const [mall, file] of Object.entries(paths)) {
+    const stat = await fs.stat(file).catch(error => {
+      if (error.code !== "ENOENT") throw error;
+      return null;
+    });
+    if (interrupted || !stat || stat.mtimeMs < sourceStat.mtimeMs) malls.push(mall);
+  }
+  if (!malls.length) return;
+  const value = await readArchiveJson(archivePath);
+  const normalized = normalizeArchiveDocument(value);
+  if (!isGroupedArchive(value) || !Object.keys(value).every(name => name === normalizeText(name).toLowerCase())) {
+    normalized.needsGroupedMigration = true;
+    await writeArchiveUnlocked(normalized, archivePath);
+    return;
+  }
+  await saveCollectionArchives(value, malls, paths);
+  if (interrupted) await fs.unlink(collectionSyncMarker);
+}
+
+function initializeProductArchives() {
+  return runWithArchiveLock(async () => {
+    await ensureVersionArchiveUnlocked();
+    await ensureCollectionArchivesUnlocked();
+  });
 }
 
 /** 변경 통계를 생성한다. */
@@ -629,7 +642,7 @@ function canUpdateProductField(source, field, value) {
   return false;
 }
 
-/** 번역 결과의 빈 값이 기존 상품명을 지우지 않도록 병합한다. */
+/** 번역 결과의 빈 값이 기존 상품명이나 설명을 지우지 않도록 병합한다. */
 function mergeTranslationProductFields(
   result,
   incoming,
@@ -664,6 +677,14 @@ function mergeTranslationProductFields(
       value,
       stats,
     ) || changed;
+  }
+
+  for (const field of ["descriptionKo", "descriptionJa", "descriptionEn"]) {
+    const value = trimTranslationText(incoming[field]);
+    if (value) changed = setChangedField(result, field, value, stats) || changed;
+  }
+  if (Array.isArray(incoming.specs) && incoming.specs.length) {
+    changed = setChangedField(result, "specs", mergeSpecTranslations(result.specs, incoming.specs), stats) || changed;
   }
 
   return changed;
@@ -807,6 +828,7 @@ function mergeProduct(
   const specialObserved = incomingProduct?.specialObserved === true;
   const inventoryUnavailable =
     incomingProduct?.inventoryUnavailable === true;
+  const verifiedImageFields = source === "detail" && incomingProduct?.verifiedImageFields;
   const incoming = normalizeIncomingProduct(incomingProduct);
 
   if (!incoming) {
@@ -869,7 +891,12 @@ function mergeProduct(
 
       const verifiedSingleStockField = detailSingleStockObserved &&
         ["stockQuantity", "stockStatus", "saleStatus"].includes(field);
-      if (!verifiedSingleStockField && !canUpdateProductField(source, field, incoming[field])) {
+      // An explicitly verified empty list clears confirmed missing images. An
+      // unverified field is left alone even if the new collection saw some URLs.
+      const canUpdate = Array.isArray(verifiedImageFields) && IMAGE_FIELDS.has(field)
+        ? verifiedImageFields.includes(field)
+        : canUpdateProductField(source, field, incoming[field]);
+      if (!verifiedSingleStockField && !canUpdate) {
         continue;
       }
 
@@ -877,9 +904,9 @@ function mergeProduct(
        * 상세 수집에서 확인된 메인·상세 이미지 배열을 최신값으로 반영한다.
        * /thumb/ 중복 URL은 imageUrls에서 제외하고 thumbnailUrl로만 관리한다.
        */
-      const value = ["imageUrls", "descriptionImageUrls"].includes(field)
-        ? normalizeImageUrls(incoming[field])
-        : incoming[field];
+      let value = incoming[field];
+      if (["imageUrls", "descriptionImageUrls"].includes(field)) value = normalizeImageUrls(value);
+      if (field === "specs") value = preserveObservedSpecTranslations(value, result.specs);
 
       changed = setChangedField(
         result,
@@ -890,9 +917,7 @@ function mergeProduct(
     }
   }
 
-  if (!result.options || typeof result.options !== "object") {
-    result.options = {};
-  }
+  result.options = Object.assign(Object.create(null), result.options);
 
   /** 재고 또는 정상 상세에서 SINGLE로 확인한 경우에만 과거 옵션을 비운다. */
   if (
@@ -1055,26 +1080,32 @@ function archiveToMallGroups(archive) {
 }
 
 /** 현재 릴리즈 archive를 sourceMall을 포함한 쇼핑몰별 배열로 저장한다. */
-async function writeArchiveUnlocked(archive) {
-  const grouped = archiveToMallGroups(archive);
-  await fs.mkdir(ARCHIVE_DIRECTORY, {
-    recursive: true,
-  });
+async function writeArchiveUnlocked(archive, archivePath = ARCHIVE_PATH) {
+  await writeGroupedArchiveUnlocked(archiveToMallGroups(archive), archivePath, archive.needsGroupedMigration);
+  archive.needsGroupedMigration = false;
+}
 
-  const temporaryPath = `${ARCHIVE_PATH}.${process.pid}.${randomUUID()}.tmp`;
+async function writeGroupedArchiveUnlocked(grouped, archivePath, needsMigration, { recoverCollectionSync = false } = {}) {
+  if (archivePath === ARCHIVE_PATH) lookupSnapshot = undefined;
+  const collectionSyncMarker = `${archivePath}.sync`;
+  const paths = collectionArchivePaths(path.dirname(archivePath));
+  if (needsMigration) {
+    await fs.copyFile(archivePath, `${archivePath}.before-mall-groups.bak`, fs.constants.COPYFILE_EXCL)
+      .catch((error) => { if (error.code !== "EEXIST") throw error; });
+  }
+  await fs.writeFile(collectionSyncMarker, "", "utf8");
+  await writeJsonAtomically(archivePath, grouped);
   try {
-    await fs.writeFile(temporaryPath,
-      `${JSON.stringify(grouped, null, 2)}\n`, "utf8");
-    if (archive.needsGroupedMigration) {
-      await fs.copyFile(ARCHIVE_PATH, `${ARCHIVE_PATH}.before-mall-groups.bak`, fs.constants.COPYFILE_EXCL)
-        .catch((error) => { if (error.code !== "EEXIST") throw error; });
+    await saveCollectionArchives(grouped, Object.keys(paths), paths);
+    await fs.unlink(collectionSyncMarker);
+  } catch (error) {
+    if (!recoverCollectionSync) throw error;
+    try {
+      await ensureCollectionArchivesUnlocked(archivePath);
+    } catch (syncError) {
+      console.warn("[ARCHIVE] 수집 아카이브 동기화 대기", syncError.code || syncError.message);
+      return { collectionSyncPending: true };
     }
-    await fs.rename(temporaryPath, ARCHIVE_PATH);
-    archive.needsGroupedMigration = false;
-  } finally {
-    await fs.unlink(temporaryPath).catch((error) => {
-      if (error.code !== "ENOENT") console.warn("[ARCHIVE] 임시 파일 정리 실패", error.message);
-    });
   }
 }
 
@@ -1092,6 +1123,10 @@ function archiveToTranslationItems(archive, sourceMall = "") {
     nameKo: normalizeText(product.nameKo),
     nameJa: normalizeText(product.nameJa),
     nameEn: normalizeText(product.nameEn),
+    descriptionKo: trimTranslationText(product.descriptionKo),
+    descriptionJa: trimTranslationText(product.descriptionJa),
+    descriptionEn: trimTranslationText(product.descriptionEn),
+    ...(product.specs?.length && { specs: product.specs }),
     options: (product.options || []).map((option) => ({
       id: normalizeText(option.id),
       ko: normalizeText(option.nameKo || option.ko),
@@ -1104,6 +1139,330 @@ function archiveToTranslationItems(archive, sourceMall = "") {
 /** 현재 앱 버전의 통합 archive를 읽는다. */
 function readProductArchive() {
   return runWithArchiveLock(() => readArchiveUnlocked());
+}
+
+// 요청 목록은 같은 시점의 아카이브를 본다. 선택된 상품만 복사해 인덱스의 원본을 보존한다.
+function lookupArchiveProducts(entries) {
+  return runWithArchiveLock(async () => {
+    await ensureVersionArchiveUnlocked();
+    await ensureCollectionArchivesUnlocked();
+    const stat = await fs.stat(ARCHIVE_PATH, { bigint: true });
+    const signature = [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(":");
+    if (lookupSnapshot?.signature !== signature) {
+      const { products } = normalizeArchiveDocument(await readArchiveJson(ARCHIVE_PATH));
+      lookupSnapshot = { signature, products };
+    }
+    return entries.map(({ site, id }) => {
+      const product = lookupSnapshot.products[apiProductKey(site, id)];
+      return product ? materializeProduct(product) : null;
+    });
+  });
+}
+
+function apiError(statusCode, message) {
+  return Object.assign(new Error(message), { statusCode });
+}
+
+function apiProductKey(site, id) {
+  if (!Object.hasOwn(COLLECTION_ARCHIVE_PATHS, site) || typeof id !== "string" || !id || id !== normalizeText(id)) {
+    throw apiError(400, "사이트와 상품 ID를 확인하세요.");
+  }
+  return getProductArchiveKey({ sourceMall: site, id });
+}
+
+function validateApiOptions(options) {
+  if (!Array.isArray(options)) throw apiError(400, "options는 배열이어야 합니다.");
+  const seen = new Set();
+  for (const option of options) {
+    if (typeof option?.id !== "string" || !option.id || option.id !== normalizeText(option.id) || seen.has(option.id)) {
+      throw apiError(400, "옵션 ID는 비어 있거나 중복될 수 없습니다.");
+    }
+    seen.add(option.id);
+  }
+}
+
+function applyApiInventory(target, input, isOption = false) {
+  if (Object.hasOwn(input, "stockQuantity")) {
+    const quantity = input.stockQuantity;
+    if (quantity !== null && (!Number.isSafeInteger(quantity) || quantity < 0)) {
+      throw apiError(400, "stockQuantity는 0 이상의 정수 또는 null이어야 합니다.");
+    }
+    target.stockQuantity = quantity;
+    if (!isOption) {
+      target.stockStatus = quantity === null ? "" : normalizeStockStatus({
+        maxStock: quantity, lowStockThreshold: target.lowStockThreshold ?? createProduct().lowStockThreshold,
+      });
+    }
+  }
+  if (Object.hasOwn(input, "isSoldOut")) {
+    if (typeof input.isSoldOut !== "boolean") throw apiError(400, "isSoldOut은 boolean이어야 합니다.");
+    target[isOption ? "status" : "saleStatus"] = input.isSoldOut ? "SOLD_OUT" : "ON_SALE";
+  }
+}
+
+// Keep the original grouped rows for an API write so fields from older and
+// newer collectors survive a targeted inventory change. Validate identities
+// with the same rules as crawler reads before committing either archive copy.
+async function readGroupedArchiveForWrite() {
+  const raw = await readArchiveGroupsUnlocked();
+  const archive = normalizeArchiveDocument(raw);
+  const needsMigration = !isGroupedArchive(raw) || Object.keys(raw).some(mall => mall !== normalizeText(mall).toLowerCase());
+  const grouped = needsMigration ? archiveToMallGroups(archive) : raw;
+  return { grouped, needsMigration, archive };
+}
+
+async function readApiWriteTarget(site, id) {
+  const key = apiProductKey(site, id);
+  const { grouped, needsMigration, archive } = await readGroupedArchiveForWrite();
+  const rows = grouped[site] ??= [];
+  const row = Object.hasOwn(archive.products, key) ? rows.find(item => normalizeText(item.id || item.productId) === id) : null;
+  return { grouped, needsMigration, rows, row };
+}
+
+function findArchiveRuleMatches(grouped, rule, keys) {
+  const matches = new Map();
+  for (const [sourceMall, rows] of Object.entries(grouped)) {
+    for (const row of rows) {
+      const id = normalizeText(row.id || row.productId);
+      const key = getProductArchiveKey({ id, sourceMall });
+      if (keys && !keys.has(key)) continue;
+      const nameKo = trimTranslationText(row.nameKo);
+      const descriptionKo = trimTranslationText(row.descriptionKo);
+      const productTextMatches = matchesTranslationRule(rule, nameKo, descriptionKo);
+      const optionRows = Object.entries(row.options || {});
+      const options = optionRows.flatMap(([, option], index) => {
+        const nameKo = trimTranslationText(option?.nameKo || option?.ko || option?.optionText);
+        return matchesTranslationRule(rule, nameKo) ? [{ index, nameKo }] : [];
+      });
+      const specRows = Array.isArray(row.specs) ? row.specs : [];
+      const specs = specRows.flatMap((spec, index) => {
+        const label = trimTranslationText(spec?.labelKo);
+        const value = trimTranslationText(spec?.valueKo);
+        const labelKo = matchesTranslationRule(rule, label) ? label : "";
+        const valueKo = matchesTranslationRule(rule, value) ? value : "";
+        return labelKo || valueKo ? [{ index, labelKo, valueKo }] : [];
+      });
+      if (!productTextMatches && !options.length && !specs.length) continue;
+
+      const input = {
+        key,
+        nameKo: productTextMatches ? nameKo : "",
+        descriptionKo: productTextMatches ? descriptionKo : "",
+        ...(options.length && { options }),
+        ...(specs.length && { specs }),
+      };
+      const nestedSources = {
+        options: options.map(({ index }) => {
+          const [key, option] = optionRows[index];
+          return normalizeText(option.id || option.optionId) || key;
+        }),
+        specs: specs.map(({ index }) => localizedSpecSource(specRows[index])),
+      };
+      matches.set(key, { row, input, nestedSources, optionRows, specRows });
+    }
+  }
+  return matches;
+}
+
+function createArchiveTranslationPatch({ row, input, optionRows, specRows }, output, suffix) {
+  const patch = [];
+  function addFields(target, source, translation, fields) {
+    for (const field of fields) {
+      if (!source[`${field}Ko`]) continue;
+      const targetField = `${field}${suffix}`;
+      const text = trimTranslationText(translation?.[targetField]);
+      patch.push([target, targetField, field === "description" ? text : normalizeText(text)]);
+    }
+  }
+
+  addFields(row, input, output, ["name", "description"]);
+  const options = new Map((output?.options || []).map(item => [item.index, item]));
+  for (const option of input.options || []) {
+    const [, target] = optionRows[option.index];
+    const field = `name${suffix}`;
+    const name = normalizeText(trimTranslationText(options.get(option.index)?.[field]));
+    patch.push([target, field, name]);
+    if (suffix === "Ja") patch.push([target, "name", name]);
+  }
+  const specs = new Map((output?.specs || []).map(item => [item.index, item]));
+  for (const spec of input.specs || []) {
+    addFields(specRows[spec.index], spec, specs.get(spec.index), ["label", "value"]);
+  }
+  return patch;
+}
+
+/** 통합 아카이브를 번역한 뒤 같은 원문의 상품만 갱신하고 수집본도 동기화한다. */
+async function retranslateArchiveProducts(rule, translateProducts, { beforeCommit } = {}) {
+  const suffix = { ja: "Ja", en: "En" }[rule.targetLanguage];
+  if (suffix !== "Ja" && suffix !== "En") throw new TypeError("재번역할 언어를 확인하세요.");
+  const stats = { matchedProductCount: 0, updatedProductCount: 0, unchangedProductCount: 0,
+    failedProductCount: 0, skippedProductCount: 0 };
+  const initialMatches = await runWithArchiveLock(async () => {
+    const { grouped } = await readGroupedArchiveForWrite();
+    const found = findArchiveRuleMatches(grouped, rule);
+    if (!found.size) await beforeCommit?.();
+    return [...found.values()].map(({ input, nestedSources }) => ({ input, nestedSources }));
+  });
+  stats.matchedProductCount = initialMatches.length;
+  if (!stats.matchedProductCount) return stats;
+
+  const keys = new Set(initialMatches.map(({ input }) => input.key));
+  const translations = new Map();
+  let inputs = initialMatches;
+  let retryChangedSources = true;
+  for (;;) {
+    const output = await translateProducts(inputs.map(({ input }) => input), rule.targetLanguage);
+    const byKey = new Map(output.map(item => [item.key, item]));
+    for (const { input, nestedSources } of inputs) {
+      translations.set(input.key, { input, nestedSources, output: byKey.get(input.key) });
+    }
+
+    const retryTargets = await runWithArchiveLock(async () => {
+      const { grouped, needsMigration } = await readGroupedArchiveForWrite();
+      const matches = findArchiveRuleMatches(grouped, rule, keys);
+      const changedSources = [];
+      const nextStats = { ...stats, skippedProductCount: stats.matchedProductCount - matches.size };
+      for (const [key, match] of matches) {
+        const { input, nestedSources } = match;
+        const translated = translations.get(key);
+        if (!isSameJson(input, translated.input) || !isSameJson(nestedSources, translated.nestedSources)) {
+          changedSources.push({ input, nestedSources });
+          nextStats.failedProductCount++;
+          continue;
+        }
+
+        const patch = createArchiveTranslationPatch(match, translated.output, suffix);
+        if (patch.some(([, , value]) => !value)) {
+          nextStats.failedProductCount++;
+        } else if (patch.some(([target, field, value]) => target[field] !== value)) {
+          for (const [target, field, value] of patch) target[field] = value;
+          nextStats.updatedProductCount++;
+        } else {
+          nextStats.unchangedProductCount++;
+        }
+      }
+      if (retryChangedSources && changedSources.length) return changedSources;
+      if (nextStats.failedProductCount && nextStats.failedProductCount === matches.size) {
+        throw new Error("아카이브 상품에 적용할 수 있는 번역 결과가 없습니다.");
+      }
+
+      await beforeCommit?.();
+      if (nextStats.updatedProductCount) {
+        const write = await writeGroupedArchiveUnlocked(grouped, ARCHIVE_PATH, needsMigration, {
+          recoverCollectionSync: true,
+        });
+        if (write?.collectionSyncPending) nextStats.collectionSyncPending = true;
+      }
+      Object.assign(stats, nextStats);
+      return null;
+    });
+    if (!retryTargets) return stats;
+    inputs = retryTargets;
+    retryChangedSources = false;
+  }
+}
+
+function createArchiveProduct(site, id, fields) {
+  return runWithArchiveLock(async () => {
+    const { grouped, needsMigration, rows, row } = await readApiWriteTarget(site, id);
+    if (row) throw apiError(409, "이미 등록된 상품입니다.");
+    if (Object.hasOwn(fields, "options")) validateApiOptions(fields.options);
+    const product = normalizeIncomingProduct({
+      ...fields, sourceMall: site, id, createdAt: new Date().toISOString(), updatedAt: null,
+    });
+    applyApiInventory(product, fields);
+    for (const option of fields.options || []) applyApiInventory(product.options[option.id], option, true);
+    const stored = materializeProduct(product);
+    rows.push(stored);
+    await writeGroupedArchiveUnlocked(grouped, ARCHIVE_PATH, needsMigration);
+    return stored;
+  });
+}
+
+// A live lookup may observe a sale badge without seeing a quantity, or read
+// one option while another is unavailable. Preserve everything it did not see.
+const COLLECTED_FIELDS = new Set([...GENERAL_FIELDS, ...DETAIL_FIELDS]);
+const COLLECTED_OPTION_FIELDS = OPTION_FIELDS.filter(field => field !== "id" && field !== "sku");
+
+function mergeObservedFields(record, observation, fields) {
+  for (const field of fields) {
+    const value = observation[field];
+    const verifiedImage = IMAGE_FIELDS.has(field) && Array.isArray(observation.verifiedImageFields) &&
+      observation.verifiedImageFields.includes(field);
+    if (value == null || (!verifiedImage && (value === "" || (Array.isArray(value) && !value.length)))) continue;
+    if (field === "stockQuantity" && (!Number.isSafeInteger(value) || value < 0)) {
+      throw apiError(502, "수집한 재고 수량을 확인할 수 없습니다.");
+    }
+    if (field === "category") {
+      const depths = Object.entries(normalizeProductCategory(value)).filter(([, label]) => label);
+      if (depths.length) record.category = { ...record.category, ...Object.fromEntries(depths) };
+    } else if (field === "specs") {
+      record.specs = cloneJson(preserveObservedSpecTranslations(value, record.specs));
+    } else {
+      if (field === "wholesalePrice" && value !== record.wholesalePrice) record.yenWholesalePrice = null;
+      if (field === "originalPrice" && value !== record.originalPrice) record.yenOriginalsalePrice = null;
+      record[field] = cloneJson(value);
+    }
+  }
+}
+
+function mergeCollectedArchiveProduct(site, id, observation) {
+  return runWithArchiveLock(async () => {
+    const { grouped, needsMigration, rows, row } = await readApiWriteTarget(site, id);
+    const now = new Date().toISOString();
+    const product = row || { ...createProduct(id), sourceMall: site, createdAt: now };
+    mergeObservedFields(product, observation, COLLECTED_FIELDS);
+    const existingOptions = Object.values(product.options || {}).filter(Boolean);
+    const byId = new Map(existingOptions.map(option => [normalizeText(option.id || option.optionId), option]));
+    if (observation.options?.length) {
+      validateApiOptions(observation.options);
+      for (const observed of observation.options) {
+        let option = byId.get(observed.id);
+        if (!option) {
+          option = createEmptyOption(observed.id);
+          existingOptions.push(option);
+          byId.set(observed.id, option);
+          product.options = existingOptions;
+        }
+        mergeObservedFields(option, observed, COLLECTED_OPTION_FIELDS);
+      }
+    }
+    if (row) product.updatedAt = now;
+    const result = materializeProduct(normalizeIncomingProduct({ ...product, id, sourceMall: site }));
+    if (row) {
+      product.type = result.type;
+      product.sku = result.sku;
+      for (const option of result.options) {
+        if (option.id && byId.has(option.id)) byId.get(option.id).sku = option.sku;
+      }
+    } else rows.push(result);
+    await writeGroupedArchiveUnlocked(grouped, ARCHIVE_PATH, needsMigration);
+    return result;
+  });
+}
+
+function updateArchiveInventory(site, id, patch) {
+  return runWithArchiveLock(async () => {
+    const { grouped, needsMigration, row: product } = await readApiWriteTarget(site, id);
+    if (!product) throw apiError(404, "등록된 상품을 찾을 수 없습니다.");
+    const previous = JSON.stringify(product);
+    applyApiInventory(product, patch);
+    if (Object.hasOwn(patch, "options")) {
+      validateApiOptions(patch.options);
+      const optionsById = new Map(Object.values(product.options || {}).filter(Boolean)
+        .map(option => [normalizeText(option.id || option.optionId), option]));
+      for (const option of patch.options) {
+        const target = optionsById.get(option.id);
+        if (!target) throw apiError(404, "등록된 옵션을 찾을 수 없습니다.");
+        applyApiInventory(target, option, true);
+      }
+    }
+    if (JSON.stringify(product) !== previous) {
+      product.updatedAt = new Date().toISOString();
+      await writeGroupedArchiveUnlocked(grouped, ARCHIVE_PATH, needsMigration);
+    }
+    return materializeProduct(normalizeIncomingProduct({ ...product, sourceMall: site }));
+  });
 }
 
 /** 확인한 천유 옵션 바코드만 기존 상품 아카이브에 반영한다. */
@@ -1161,6 +1520,22 @@ function updateCheonyuOptionBarcodes(rows) {
   });
 }
 
+// 번역 대상인 원문만 비교한다. 중간에 바뀐 가격과 재고는 그대로 유지한다.
+function matchesTranslationSource(current, expected) {
+  if (!current || current.nameKo !== expected.nameKo) return false;
+  if (Object.hasOwn(expected, "descriptionKo") &&
+      trimTranslationText(current.descriptionKo) !== trimTranslationText(expected.descriptionKo)) return false;
+  if (Array.isArray(expected.specs)) {
+    const sources = specs => (Array.isArray(specs) ? specs : []).map(localizedSpecSource)
+      .filter(({ labelKo, valueKo }) => labelKo || valueKo);
+    if (!isSameJson(sources(current.specs), sources(expected.specs))) return false;
+  }
+  const currentOptions = current.options || {};
+  return Object.keys(currentOptions).length === expected.options.length &&
+    expected.options.every(option => Object.hasOwn(currentOptions, option.id) &&
+      currentOptions[option.id].nameKo === option.nameKo);
+}
+
 /**
  * 상품 배열을 productId와 optionId 기준으로 통합 archive에 병합한다.
  * 버전별 archive에는 상품 필드를 유지한 쇼핑몰별 배열을 저장한다.
@@ -1171,6 +1546,7 @@ function updateProductArchive(products, {
   collectedAt = new Date().toISOString(),
   missingProductScan = null,
   includeDetailOptionStock = false,
+  expectedTranslationSources,
 } = {}) {
   return runWithArchiveLock(async () => {
     if (["general", "detail", "inventory", "sale-status"].includes(source) &&
@@ -1196,10 +1572,10 @@ function updateProductArchive(products, {
     }
 
     const scan = source === "general" ? normalizeMissingProductScan(missingProductScan) : null;
-    const archive = await readArchiveUnlocked();
+    const previous = await readArchiveGroupsUnlocked();
+    const archive = normalizeArchiveDocument(previous);
     const stats = createStats(source);
     const currentProductIds = [];
-    let changed = false;
 
     for (const product of products || []) {
       const productId = normalizeText(
@@ -1211,6 +1587,8 @@ function updateProductArchive(products, {
       }
 
       const productKey = getProductArchiveKey(product);
+      const expected = source === "translation" && expectedTranslationSources?.get(productId);
+      if (expected && !matchesTranslationSource(archive.products[productKey], expected)) continue;
       if (source === "sale-status") {
         // A list badge observes sale status only. Preserve stock, options and all
         // catalog fields, and do not create empty products for unknown IDs.
@@ -1237,8 +1615,6 @@ function updateProductArchive(products, {
       );
 
       archive.products[productKey] = merged.product;
-      changed = merged.changed || changed;
-
       if (merged.changed) {
         stats.changedProductIds.push(productId);
       }
@@ -1247,12 +1623,12 @@ function updateProductArchive(products, {
     const inputProductCount = currentProductIds.length;
     markMissingProductsHidden(archive, scan, currentProductIds, stats, collectedAt);
 
-    /**
-     * 이전 배열·wrapper 형식 archive도 한 번의 실행으로
-     * 쇼핑몰별 배열 형식으로 변환되도록 항상 저장한다.
-     * 실제 필드값은 달라진 항목만 mergeProduct에서 갱신된다.
-     */
-    await writeArchiveUnlocked(archive);
+    // 입력이 없어도 구형 상품 필드나 저장 형식은 한 번 정규화한다.
+    const grouped = archiveToMallGroups(archive);
+    if (stats.changedProductIds.length || !isSameJson(previous, grouped)) {
+      await writeGroupedArchiveUnlocked(grouped, ARCHIVE_PATH, !isGroupedArchive(previous));
+    }
+    archive.needsGroupedMigration = false;
 
     console.log(`[ARCHIVE] ${source} 병합 완료`, {
       inputProductCount,
@@ -1283,10 +1659,18 @@ module.exports = {
   ARCHIVE_DIRECTORY,
   ARCHIVE_PATH,
   ARCHIVE_VERSION,
+  COLLECTION_ARCHIVE_PATHS,
+  initializeProductArchives,
+  lookupArchiveProducts,
+  createArchiveProduct,
+  mergeCollectedArchiveProduct,
+  updateArchiveInventory,
   archiveToMallGroups,
   archiveToProductArray,
   archiveToTranslationItems,
   readProductArchive,
+  readProductArchiveGroups,
+  retranslateArchiveProducts,
   updateCheonyuOptionBarcodes,
   updateProductArchive,
 };

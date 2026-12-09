@@ -1,19 +1,23 @@
 (function () {
-  window.createLifecycleCollectionView = function ({ document, getState, start, chooseOutput, getOutputDirectory }) {
+  window.createLifecycleCollectionView = function ({ document, getState, getAccounts, start, chooseOutput, getOutputDirectory }) {
     const element = name => document.getElementById(`lifecycle${name}`);
     const form = element("Form");
     const descriptions = {
-      inventory: "로그인 필요 · 메인 페이지에서 선택한 베스트 목록에 들어가 상품·옵션별 재고를 팝업으로 확인합니다.",
+      inventory: "로그인 후 베스트 상품과 옵션의 재고를 확인합니다.",
       popular: "로그인 필요 · 천유 전체상품을 인기상품순으로 정렬해 상품·옵션별 재고를 확인합니다.",
-      newProducts: "이번 달·지난달 신상품의 목록과 상세를 비로그인으로 읽습니다. 새 옵션 상품의 바코드는 선택한 계정으로 장바구니에서 확인합니다.",
-      changes: "로그인 필요 · 품절 상태를 반영하거나 최근 재입고 상품의 팝업 재고를 확인합니다.",
+      newProducts: "이번 달·지난달 목록에서 아카이브에 없는 상품을 찾습니다. 옵션 상품의 바코드는 선택한 계정으로 로그인해 상세 정보 팝업에서 확인합니다.",
+      changes: "로그인 필요 · 최근 재입고 상품의 팝업 재고를 확인합니다.",
     };
     const selectedAccounts = { popular: new Set(), changes: new Set() };
     let submitting = false;
 
+    function isSoldOut() {
+      return element("Kind").value === "changes" && element("Change").value === "soldOut";
+    }
+
     function parallelMode() {
       const kind = element("Kind").value;
-      if (kind === "changes") return "changes";
+      if (kind === "changes" && !isSoldOut()) return "changes";
       if (kind === "inventory" && element("Best").value === "popular") return "popular";
       return null;
     }
@@ -23,6 +27,10 @@
     }
 
     function updateScope() {
+      if (isSoldOut()) {
+        element("Scope").textContent = "전체 상품 목록 · 탭 5개 · 10페이지씩 자동 배정";
+        return;
+      }
       const mode = parallelMode();
       if (!mode) {
         element("Scope").textContent = element("Kind").value === "inventory" ? "선택한 베스트 목록 전체"
@@ -33,12 +41,10 @@
 
       if (mode === "changes") {
         const change = element("Change").value;
-        element("Scope").textContent = change === "soldOut" ? "전체 상품 목록 · 10페이지씩 자동 배정"
-          : `최근 ${change === "restock90" ? 90 : 30}일 · 최신 재입고순 · 1페이지씩 자동 배정`;
-        const accounts = getAccountsForSelection(getState());
+        element("Scope").textContent = `최근 ${change === "restock90" ? 90 : 30}일 · 최신 재입고순 · 1페이지씩 자동 배정`;
+        const accounts = getAccounts();
         const first = accounts.find(account => account.id === selectedAccounts.changes.values().next().value);
-        element("AccountsHelp").textContent = change === "soldOut" ? "계정이 작업을 끝내면 다음 페이지 묶음을 맡습니다."
-          : first ? `기준 계정은 ${accountLabel(first, accounts)}입니다. 이 계정의 이전 확인 기록을 사용합니다.`
+        element("AccountsHelp").textContent = first ? `기준 계정은 ${accountLabel(first, accounts)}입니다. 이 계정의 이전 확인 기록을 사용합니다.`
           : "첫 번째로 선택한 계정의 목록과 이전 확인 기록을 기준으로 확인합니다.";
         return;
       }
@@ -60,38 +66,43 @@
       const kind = element("Kind").value;
       const mode = parallelMode();
       const popular = mode === "popular";
-      const loginRequired = kind !== "newProducts";
-      const selectedProducts = kind === "newProducts" && element("NewProductScope").value === "productIds";
+      const soldOut = isSoldOut();
+      const newProducts = kind === "newProducts";
+      const selectedProducts = newProducts && element("NewProductScope").value === "productIds";
       element("KindHelp").textContent = selectedProducts
-        ? "입력한 상품 번호의 상세를 비로그인으로 읽습니다. 옵션 상품의 바코드는 선택한 계정으로 장바구니에서 확인합니다."
-        : descriptions[popular ? "popular" : kind];
-      element("NewProductScope").hidden = kind !== "newProducts";
-      element("NewProductScope").disabled = kind !== "newProducts" || submitting;
+        ? "입력한 상품 번호를 수집합니다. 옵션 상품의 바코드는 선택한 계정으로 로그인해 상세 정보 팝업에서 확인합니다."
+        : soldOut ? "로그인 없이 전체 상품 목록을 확인합니다. 먼저 끝난 탭이 다음 페이지 묶음을 맡습니다."
+          : descriptions[popular ? "popular" : kind];
+      element("NewProductScope").hidden = !newProducts;
+      element("NewProductScope").disabled = !newProducts || submitting;
       element("NewProductIdsField").hidden = !selectedProducts;
       element("NewProductIds").disabled = !selectedProducts || submitting;
       element("Best").disabled = kind !== "inventory";
       element("BestField").hidden = kind !== "inventory";
-      element("BestHelp").hidden = popular;
       element("SurplusExclusion").hidden = !popular;
       element("SurplusExclusion").disabled = !popular || submitting;
       element("SurplusExclusionHelp").hidden = !popular;
-      element("AccountField").hidden = Boolean(mode);
-      element("Account").disabled = Boolean(mode);
+      element("AccountField").hidden = Boolean(mode) || soldOut;
+      element("Account").disabled = element("AccountField").hidden;
       element("AccountsField").hidden = !mode;
-      if (mode) renderAccountSelection(getAccountsForSelection(getState()), selectedAccounts[mode]);
+      if (mode) renderAccountSelection(getAccounts(), selectedAccounts[mode]);
       element("Change").disabled = kind !== "changes";
       element("ChangeField").hidden = kind !== "changes";
-      const soldOut = element("Change").value === "soldOut";
       element("ChangeHelp").textContent = soldOut
-        ? "전체 상품 목록의 품절 표시를 확인해 아카이브의 판매 상태만 품절로 바꿉니다."
+        ? "품절 표시가 있는 기존 상품의 판매 상태를 품절로 바꿉니다. 목록 조회 한도는 설정에서 변경할 수 있습니다."
         : "처음에는 선택 기간 전체를 확인하고, 이후에는 기준 계정의 마지막 확인 기록 이후에 재입고된 상품을 확인합니다.";
       element("ProductLimit").hidden = !popular;
       element("ProductLimit").disabled = !popular;
       element("ScopeLabel").textContent = popular ? "계정당 수집 개수" : mode === "changes" ? "페이지 배정" : "수집 범위";
+      element("ScopeField").classList.toggle("wide-field", !newProducts);
+      element("ScopeField").classList.toggle("scope-summary", !newProducts && !popular);
       updateScope();
-      element("OpenAi").disabled = loginRequired;
-      element("Delay").disabled = loginRequired;
+      element("OpenAi").disabled = !newProducts;
+      element("OpenAi").closest("label").hidden = !newProducts;
+      element("Delay").disabled = !newProducts;
+      element("Delay").closest("label").hidden = !newProducts;
       element("RepeatDays").disabled = element("RunMode").value !== "repeat";
+      element("RepeatDays").closest("label").hidden = element("RepeatDays").disabled;
       element("Submit").disabled = submitting;
     }
     function options(select, items, placeholder, label = item => item.name) {
@@ -108,14 +119,6 @@
         select.append(option);
       }
       if (items.some(item => item.id === selected)) select.value = selected;
-    }
-
-    function getCheonyuAccounts(state) {
-      return state.accounts.filter(account => !account.mall || account.mall === "cheonyu");
-    }
-
-    function getAccountsForSelection(state) {
-      return getCheonyuAccounts(state);
     }
 
     function accountLabel(account, accounts) {
@@ -151,7 +154,7 @@
         if (profile.provider) return ["decodo", "dataimpulse"].includes(profile.provider);
         try { return ["gate.decodo.com", "gw.dataimpulse.com"].includes(new URL(profile.server).hostname); } catch { return false; }
       }), "Decodo / DataImpulse 프록시 선택");
-      const accounts = getCheonyuAccounts(state);
+      const accounts = getAccounts();
       options(element("Account"), accounts, accounts.length ? "등록 계정 선택" : "천유 계정을 먼저 등록하세요", account => accountLabel(account, accounts));
       options(element("OpenAi"), state.credentialProfiles.openAiKeys, "한국어 원문 수집");
       element("Output").value = getOutputDirectory();
@@ -174,11 +177,11 @@
 
     function accountFields(account) {
       return account?.id ? { accountId: account.loginId, accountPw: account.password,
-        accountName: account.name, localCredentialId: account.id } : {};
+        accountName: account.name, localCredentialId: account.id, accountMall: account.mall || "" } : {};
     }
 
     function batchPayloads(input, mode) {
-      const accounts = new Map(getAccountsForSelection(getState()).map(account => [account.id, account]));
+      const accounts = new Map(getAccounts().map(account => [account.id, account]));
       const selected = [...selectedAccounts[mode]].map(id => accounts.get(id));
       if (!selected.length || selected.some(account => !account)) throw new Error("수집에 사용할 천유 계정을 한 개 이상 선택하세요.");
       const payloads = selected.map(account => ({ ...input, ...accountFields(account) }));
@@ -201,7 +204,7 @@
         showBrowser: element("Browser").value !== "hide",
         blockImages: element("Browser").value === "show-no-images",
         executionOptions: { runMode: element("RunMode").value, repeatScheduleType: "interval",
-          repeatValue: integer("RepeatDays", 1), repeatUnit: "day" },
+          repeatValue: element("RunMode").value === "repeat" ? integer("RepeatDays", 1) : 1, repeatUnit: "day" },
       };
       if (kind !== "changes") Object.assign(input, { pageStart: 1, pageEnd: 0 });
       if (kind === "inventory") input.inventoryBest = element("Best").value;
@@ -212,9 +215,10 @@
         if (input.newProductScope === "productIds") input.newProductIds = newProductIds();
       }
       if (!input.proxyProfileId) throw new Error("Decodo 또는 DataImpulse 프록시를 등록하고 선택하세요.");
+      if (isSoldOut()) return input;
       const mode = parallelMode();
       if (mode) return batchPayloads(input, mode);
-      const account = getCheonyuAccounts(getState()).find(item => item.id === element("Account").value);
+      const account = getAccounts().find(item => item.id === element("Account").value);
       if (!account) throw new Error("천유 계정을 한 개 이상 등록하고 수집에 사용할 계정을 선택하세요.");
       Object.assign(input, accountFields(account));
       if (kind === "newProducts" && element("OpenAi").value) input.openAiProfileId = element("OpenAi").value;

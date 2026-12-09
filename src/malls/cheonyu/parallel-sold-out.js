@@ -1,114 +1,143 @@
 const { performance } = require("node:perf_hooks");
-const { buildListUrl, collectListCandidates, isSameCheonyuListUrl, resolvePageRange } = require("./site");
-const { requireLifecycleLogin } = require("./lifecycle-connection");
+const { buildListUrl, isSameCheonyuListUrl, readCheonyuListHtml, resolvePageRange } = require("./site");
 const { parseSoldOutPage } = require("./product-changes");
-const { sleepWithSignal } = require("../../utils/site-safety");
-const { formatMs, throwIfAborted } = require("../../utils/common");
+const { formatMs, isAbortError, throwIfAborted } = require("../../utils/common");
 
+const TAB_COUNT = 5;
 const PAGES_PER_ASSIGNMENT = 10;
 
-async function collectParallelSoldOut(connections, config, { onProgress = () => {}, onCycleArchive } = {}) {
+async function collectParallelSoldOut(connection, config, { onProgress, onCycleArchive, soldOutResume }) {
   const startedAt = performance.now();
   const listConfig = { ...config, category: "-1", pageStart: 1, pageEnd: 0 };
-  const validateList = (page, html, pageNo) => {
-    requireLifecycleLogin(html, "품절 확인 중 로그인 상태가 해제되었습니다.");
+  function verifyPage(page, pageNo) {
     if (!isSameCheonyuListUrl(page.url(), buildListUrl(pageNo, listConfig))) {
       throw new Error(`요청한 품절 확인 목록 ${pageNo}페이지 대신 다른 페이지로 이동했습니다.`);
     }
-  };
-  const detection = await connections[0].read(1, async ({ page, signal }) => {
-    const result = await resolvePageRange(page, listConfig, signal);
-    validateList(page, result.firstPageHtml, 1);
-    return result;
+  }
+  const detection = soldOutResume || await connection.read(1, async current => {
+    const result = await resolvePageRange(current.page, listConfig, current.signal);
+    verifyPage(current.page, 1);
+    return { ...result, session: current };
   });
-  let pageRange = detection.pageRange;
-  const workers = connections.map((_, index) => ({
-    index, pageStart: null, pageEnd: null, currentPage: null, completedPageCount: 0, status: "idle",
-  }));
-  let nextPage = 1;
-  let failure;
-  let archiveFailed = false;
-  let archiveQueue = Promise.resolve();
+  const { firstPageHtml } = detection;
+  const pageRange = { ...detection.pageRange, collectedLastPage: null, collectedPageCount: 0 };
+  const savedPages = soldOutResume?.pages || new Map();
   const seen = new Set();
   const signatures = new Set();
   const soldOutProducts = new Map();
 
-  function publishProgress(message) {
-    onProgress({ stage: "collecting", pageRange: { ...pageRange },
-      workers: workers.map(worker => ({ ...worker })), collectedProductCount: seen.size,
-      soldOutProductCount: soldOutProducts.size, message });
+  function preparePage(pageNo, products) {
+    const signature = products.map(product => product.productId).sort().join(",");
+    if (signatures.has(signature)) throw new Error(`품절 확인 ${pageNo}페이지에서 동일한 상품 목록이 반복되었습니다.`);
+    const soldOut = products.filter(product => product.isSoldOut && !soldOutProducts.has(product.productId));
+    const nextRange = { ...pageRange,
+      collectedLastPage: Math.max(pageRange.collectedLastPage || 0, pageNo),
+      collectedPageCount: pageRange.collectedPageCount + 1 };
+    return { signature, soldOut, nextRange };
   }
 
-  function savePage(connection, worker, pageNo, products) {
-    // The archive callback writes shared result and checkpoint files. Keep those writes serial.
+  function recordPage(products, { signature, soldOut, nextRange }) {
+    signatures.add(signature);
+    for (const product of products) seen.add(product.productId);
+    for (const product of soldOut) soldOutProducts.set(product.productId, product);
+    Object.assign(pageRange, nextRange);
+  }
+
+  if (savedPages.size) {
+    const completedPages = [...savedPages.keys()].sort((a, b) => a - b);
+    for (const pageNo of completedPages) {
+      const { products } = savedPages.get(pageNo);
+      recordPage(products, preparePage(pageNo, products));
+    }
+    await onCycleArchive?.({ pageRange: { ...pageRange }, completedPages,
+      resumedArchivedProducts: completedPages.flatMap(pageNo => savedPages.get(pageNo).archivedProducts) });
+  }
+
+  const needsPages = pageRange.collectedPageCount < pageRange.pageEnd;
+  let session = detection.session;
+  if (needsPages && !session) session = await connection.read(1, current => current);
+  const pages = needsPages ? [session.page, ...await Promise.all(
+    Array.from({ length: TAB_COUNT - 1 }, () => session.openTab()),
+  )] : [];
+  const workers = pages.map((_, index) => ({
+    index, pageStart: null, pageEnd: null, currentPage: null, completedPageCount: 0, status: "idle",
+  }));
+  const stop = new AbortController();
+  const signal = AbortSignal.any([session?.signal || connection.signal, stop.signal]);
+  let nextPage = 1;
+  let archiveQueue = Promise.resolve();
+  let failedWorker;
+  let closing;
+
+  function stopWorkers(worker, error) {
+    if (stop.signal.aborted) return;
+    const reason = connection.getBlockError() || (session.signal.aborted ? session.signal.reason : error);
+    if (!isAbortError(reason)) failedWorker = worker;
+    stop.abort(reason);
+    closing = connection.close();
+  }
+
+  function report(message) {
+    onProgress({ stage: "collecting", pageRange: { ...pageRange }, message,
+      workers: workers.map(worker => ({ ...worker })), collectedProductCount: seen.size,
+      soldOutProductCount: soldOutProducts.size });
+  }
+
+  function savePage(worker, pageNo, products) {
+    // Archive checkpoints share files, so only one tab may commit at a time.
     const saved = archiveQueue.then(async () => {
-      if (archiveFailed) return;
-      throwIfAborted(connection.signal);
-      const signature = products.map(product => product.productId).sort().join(",");
-      if (signatures.has(signature)) throw new Error(`품절 확인 ${pageNo}페이지에서 동일한 상품 목록이 반복되었습니다.`);
-      const soldOut = products.filter(product => product.isSoldOut && !soldOutProducts.has(product.productId));
-      const nextRange = { ...pageRange,
-        collectedLastPage: Math.max(pageRange.collectedLastPage || 0, pageNo),
-        collectedPageCount: pageRange.collectedPageCount + 1 };
-      try {
-        await onCycleArchive?.({ cycleNo: pageNo, pageRange: nextRange, completedPages: [pageNo],
-          products: soldOut, inventoryItems: [] });
-      } catch (error) {
-        archiveFailed = true;
-        throw error;
-      }
-      signatures.add(signature);
-      for (const product of products) seen.add(product.productId);
-      for (const product of soldOut) soldOutProducts.set(product.productId, product);
-      pageRange = nextRange;
+      throwIfAborted(signal);
+      const result = preparePage(pageNo, products);
+      await onCycleArchive?.({ cycleNo: pageNo, pageRange: result.nextRange, completedPages: [pageNo],
+        products: result.soldOut, inventoryItems: [], soldOutPageProducts: products });
+      recordPage(products, result);
       worker.completedPageCount++;
-      publishProgress(`상품 변동 · 품절 · ${pageNo}페이지 확인 완료 (${pageRange.collectedPageCount}/${pageRange.pageEnd})`);
+      report(`상품 변동 · 품절 · ${pageNo}페이지 확인 완료 (${pageRange.collectedPageCount}/${pageRange.pageEnd})`);
     });
-    archiveQueue = saved.catch(error => { failure ||= connection.getBlockError?.() || error; });
+    archiveQueue = saved.catch(error => stopWorkers(worker, error));
     return saved;
   }
 
-  async function runWorker(connection, worker) {
+  async function runWorker(page, worker) {
     try {
-      while (!failure && nextPage <= pageRange.pageEnd) {
+      while (!signal.aborted && nextPage <= pageRange.pageEnd) {
         const pageStart = nextPage;
         const pageEnd = Math.min(pageStart + PAGES_PER_ASSIGNMENT - 1, pageRange.pageEnd);
         nextPage = pageEnd + 1;
         Object.assign(worker, { pageStart, pageEnd, currentPage: pageStart, status: "running" });
-        publishProgress(`상품 변동 · 품절 · ${pageStart}~${pageEnd}페이지 배정`);
-        for (let pageNo = pageStart; pageNo <= pageEnd && !failure; pageNo++) {
-          throwIfAborted(connection.signal);
+        report(`상품 변동 · 품절 · ${pageStart}~${pageEnd}페이지 배정`);
+        for (let pageNo = pageStart; pageNo <= pageEnd; pageNo++) {
+          throwIfAborted(signal);
+          if (savedPages.has(pageNo)) continue;
           worker.currentPage = pageNo;
-          publishProgress(`상품 변동 · 품절 · ${pageNo}페이지 확인 중`);
-          if (worker.completedPageCount) await sleepWithSignal(config.requestDelayMs, connection.signal);
-          if (failure) break;
-          const products = await connection.read(pageNo, async ({ page, signal }) => {
-            const { html } = await collectListCandidates(page, pageNo, listConfig,
-              pageNo === 1 ? detection.firstPageHtml : null, signal);
-            if (pageNo !== 1) validateList(page, html, pageNo);
-            return parseSoldOutPage(html, pageNo, config);
-          });
+          report(`상품 변동 · 품절 · ${pageNo}페이지 확인 중`);
+          const html = pageNo === 1 && firstPageHtml ? firstPageHtml : await readCheonyuListHtml(page, pageNo, listConfig, signal);
+          verifyPage(page, pageNo);
+          const products = parseSoldOutPage(html, pageNo, config);
           if (!products.length) throw new Error(`${pageNo}페이지에서 전체 상품 목록을 확인하지 못했습니다.`);
-          await savePage(connection, worker, pageNo, products);
+          await savePage(worker, pageNo, products);
         }
       }
-      worker.status = failure ? "canceled" : "completed";
+      if (worker.status === "running") worker.status = signal.aborted ? "canceled" : "completed";
     } catch (error) {
-      const cause = connection.getBlockError?.() || error;
-      failure ||= cause;
-      worker.status = cause?.name === "AbortError" ? "canceled" : "failed";
+      stopWorkers(worker, error);
+      worker.status = failedWorker === worker ? "failed" : "canceled";
     }
-    publishProgress(`상품 변동 · 품절 · ${pageRange.collectedPageCount}/${pageRange.pageEnd}페이지 확인 완료`);
+    report(`상품 변동 · 품절 · ${pageRange.collectedPageCount}/${pageRange.pageEnd}페이지 확인 완료`);
   }
 
-  await Promise.all(connections.map((connection, index) => runWorker(connection, workers[index])));
-  if (failure) throw failure;
+  await Promise.all(pages.map((page, index) => runWorker(page, workers[index])));
+  await closing;
+  const error = connection.getBlockError() || stop.signal.reason;
+  if (error) throw error;
+  throwIfAborted(signal);
   const products = [...soldOutProducts.values()].sort((left, right) => left.page - right.page);
   const elapsedMs = performance.now() - startedAt;
   return { products, inventoryItems: [], detailItems: [], popupOptionItems: [], productSummaries: [], restockCheckpoint: null,
     summary: { mall: config.mall, collectionKind: "changes", changeType: "soldOut", collectionMode: "general",
       pageRange, collectedProductCount: seen.size, targetProductCount: products.length,
-      soldOutProductCount: products.length, productSummaryCount: 0, elapsedMs, elapsedText: formatMs(elapsedMs) } };
+      soldOutProductCount: products.length, resumedPageCount: savedPages.size, productSummaryCount: 0,
+      elapsedMs, elapsedText: formatMs(elapsedMs) } };
 }
 
 module.exports = { collectParallelSoldOut };

@@ -11,7 +11,7 @@ const mainSource = fs.readFileSync(path.join(__dirname, "../electron/main.js"), 
 const start = mainSource.indexOf("async function executeCollection(");
 const source = mainSource.slice(start, mainSource.indexOf("/** 새 수집 작업", start));
 
-function fixture(collect, { loggerError = null, retryAccounts = [], workers } = {}) {
+function fixture(collect, { loggerError = null, retryAccounts = [], workers, onUpload, config = {} } = {}) {
   const run = { id: "fixture-run", startedAtMs: Date.now(), controller: new AbortController(), accountKey: "account", openAi: { apiKey: "test-api-secret" }, safeInput: { retryAccounts }, workers };
   const runStates = new Map([[run.id, { progress: {}, files: {}, status: "running",
     request: { workerAccounts: workers?.map(worker => worker.config.accountName || worker.config.accountId) } }]]);
@@ -26,7 +26,7 @@ function fixture(collect, { loggerError = null, retryAccounts = [], workers } = 
   const sandbox = {
     path, console, Date, classifyCollectionFailure, createHash, getRetryAccounts, createRetryConfig,
     runWithAccountRetry: options => runWithAccountRetry({ ...options, wait: async () => {} }),
-    process: { env: {} }, cartAccountLocks: new Map(), activeCartUpload: null,
+    process: { env: {} }, cartAccountLocks: new Map(), activeCartUpload: null, activeOptionBarcodeCollection: null,
     environmentInfo: { userDataDir: path.resolve("fixture-user-data") },
     app: { getPath() { throw new Error("should use loaded environment user directory"); } },
     activeRuns, runStates, runResults, collectionAccountLocks,
@@ -47,25 +47,50 @@ function fixture(collect, { loggerError = null, retryAccounts = [], workers } = 
     formatMs: String,
     getErrorMessage: (error) => error.message,
     isAbortError: (error) => error.name === "AbortError",
-    productUploadScheduler: { async notifyCollectionCompleted() { notified++; } },
+    activeOliveYoungCollection: null,
+    createPublicApplicationState: () => ({ runs: [...runStates.values()] }), cloneForRenderer: structuredClone,
+    productUploadScheduler: { async notifyCollectionCompleted() { notified++; await onUpload?.(); } },
     emitState() {}, maybeQuitAfterWork() {}, latestCompletedRunId: "",
   };
   vm.createContext(sandbox);
   vm.runInContext(source, sandbox);
   for (const name of ["createAccountLockKey", "lockCollectionAccount", "findActiveRunByAccountKey",
-    "createProxySlotLockKey", "findActiveRunByProxySlotKey", "createPublicRunRequest"]) {
+    "createProxySlotLockKey", "findActiveRunByProxySlotKey", "createPublicRunRequest", "cancelCollection"]) {
     vm.runInContext(mainSource.match(new RegExp(`^function ${name}\\([^]*?^\\}`, "m"))[0], sandbox);
   }
   return {
     run: () => sandbox.executeCollection(run, {
-      mall: "cheonyu", accountId: "test-account", accountPw: "test-password",
+      mall: "cheonyu", accountId: "test-account", accountPw: "test-password", accountName: "선택 계정",
       proxy: { username: "proxy-user", password: "proxy-password" },
       proxyRotation: [{ proxy: { username: "other-user", password: "other-password" } }],
+      ...config,
     }),
     state: () => runStates.get(run.id),
+    cancel: () => sandbox.cancelCollection(run.id),
     inspect: () => ({ options, wrapped, flushed, notified, events, activeRuns, collectionAccountLocks, runResults }),
   };
 }
+
+test("public sold-out scans preserve saved pages and fail without switching accounts", async () => {
+  const directory = path.resolve("sold-out-partial");
+  let calls = 0;
+  const app = fixture(async (_, { runId, onWorkerLoginTimeout, onProgress }) => {
+    calls++;
+    assert.equal(runId, "fixture-run");
+    assert.equal(onWorkerLoginTimeout, undefined);
+    onProgress({ savedCheckpoint: { outputDirectory: directory, files: { result: path.join(directory, "result.json") }, savedPages: [1] } });
+    throw new Error("second list page failed");
+  }, {
+    config: { saleStatusOnly: true, anonymousCollection: true, accountId: "", accountPw: "" },
+    retryAccounts: [{ accountId: "unused", accountPw: "unused-secret" }],
+  });
+  await app.run();
+  assert.equal(calls, 1);
+  assert.equal(app.state().status, "failed");
+  assert.equal(app.state().error, "second list page failed");
+  assert.equal(app.state().outputDirectory, directory);
+  assert.equal(app.inspect().notified, 0);
+});
 
 test("parallel login timeout chooses an idle account without replaying saved pages", async () => {
   const workers = ["first", "busy"].map(id => ({ accountKey: `cheonyu:login:${id}`, safeInput: {},
@@ -221,23 +246,56 @@ test("successful run retains final outputs and existing upload notification", as
   assert.equal(app.inspect().flushed, true);
 });
 
-test("site access and tunnel failures reach the renderer with an automatic-repeat stop reason", async () => {
+test("cancel after completion during the upload notification leaves the saved run completed", async () => {
+  const directory = path.resolve("final-results");
+  const notifying = Promise.withResolvers();
+  const queued = Promise.withResolvers();
+  let signal;
+  const app = fixture(async (_config, options) => {
+    signal = options.signal;
+    return { files: { inventory: path.join(directory, "inventory.csv") }, payload: { summary: { collectedProductCount: 1 } } };
+  }, { onUpload() {
+    notifying.resolve();
+    return queued.promise;
+  } });
+  const finished = app.run();
+  await notifying.promise;
+  try {
+    assert.equal(app.inspect().activeRuns.size, 1);
+    assert.equal(app.cancel().runs[0].status, "completed");
+    assert.equal(signal.aborted, false);
+  } finally {
+    queued.resolve();
+    await finished;
+  }
+  assert.equal(app.inspect().activeRuns.size, 0);
+  assert.equal(app.state().status, "completed");
+  assert.equal(app.state().summary.collectedProductCount, 1);
+  assert.equal(app.cancel().runs[0].status, "completed");
+});
+
+test("terminal failures reach the renderer with the original cause and account even when a spare is available", async () => {
   for (const error of [
     Object.assign(new Error("HTTP 403"), { code: "SITE_ACCESS_BLOCKED", statusCode: 403, retryable: false }),
     new Error("page.goto: net::ERR_TUNNEL_CONNECTION_FAILED"),
+    Object.assign(new Error("장바구니 확인 필요"), { code: "CART_CLEANUP_INCOMPLETE" }),
   ]) {
-    const app = fixture(async () => { throw error; });
+    const app = fixture(async () => { throw error; }, {
+      retryAccounts: [{ accountId: "spare", accountPw: "secret", accountName: "예비 계정" }],
+    });
     await app.run();
     assert.equal(app.state().status, "failed");
     assert.equal(app.state().failure.stopAutoRepeat, true);
-    assert.equal(app.state().failure.code, "ACCOUNT_RETRY_EXHAUSTED");
-    assert.match(app.state().failure.message, /재시도할 다른 계정이 없습니다/);
+    assert.equal(app.state().failure.code, classifyCollectionFailure(error).code);
+    assert.equal(app.state().error, error.message);
+    assert.equal(app.state().retryHistory.length, 1);
+    assert.equal(app.state().retryHistory[0].accountName, "선택 계정");
     assert.equal(app.inspect().events.at(-1).details.failure.stopAutoRepeat, true);
     assert.equal(app.inspect().notified, 0);
   }
 });
 
-test("main retries access failure under the same run and preserves each attempt's checkpoint", async () => {
+test("main retries an unanswered login under the same run and preserves each attempt's checkpoint", async () => {
   const calls = [];
   const firstDir = path.resolve("attempt-one");
   const finalDir = path.resolve("attempt-two");
@@ -245,7 +303,7 @@ test("main retries access failure under the same run and preserves each attempt'
     calls.push({ account: config.accountId, runId });
     if (calls.length === 1) {
       onProgress({ savedCheckpoint: { outputDirectory: firstDir, files: { details: path.join(firstDir, "details.csv") } } });
-      throw Object.assign(new Error("HTTP 403"), { statusCode: 403 });
+      throw Object.assign(new Error("login timed out"), { code: "SITE_LOGIN_TIMEOUT" });
     }
     onProgress({ savedCheckpoint: { outputDirectory: finalDir, files: { result: path.join(finalDir, "result.json") } } });
     return { files: { inventory: path.join(finalDir, "inventory.csv") }, payload: { summary: {} } };
@@ -264,6 +322,21 @@ test("main retries access failure under the same run and preserves each attempt'
   assert.equal(app.inspect().collectionAccountLocks.size, 0);
 });
 
+test("cancel while cleaning a cart retains the failed account and the wrapped cleanup cause", async () => {
+  const app = fixture(async () => {
+    app.cancel();
+    throw new Error("옵션 확인 중단", { cause: Object.assign(new Error("장바구니 정리 미확인"), {
+      code: "CART_CLEANUP_INCOMPLETE",
+    }) });
+  }, { retryAccounts: [{ accountId: "spare", accountPw: "secret" }] });
+  await app.run();
+  assert.equal(app.state().status, "failed");
+  assert.equal(app.state().failure.code, "CART_CLEANUP_INCOMPLETE");
+  assert.equal(app.state().retryHistory.length, 1);
+  assert.equal(app.state().retryHistory[0].accountName, "선택 계정");
+  assert.equal(app.inspect().notified, 0);
+});
+
 test("failed replacement before its first save keeps the earlier result without claiming a new checkpoint", async () => {
   let attempts = 0;
   const directory = path.resolve("saved-before-retry");
@@ -277,5 +350,6 @@ test("failed replacement before its first save keeps the earlier result without 
   assert.equal(app.state().outputDirectory, directory);
   assert.equal(app.state().retryHistory[0].outputDirectory, directory);
   assert.equal(app.state().retryHistory[1].outputDirectory, "");
-  assert.equal(app.state().failure.stopAutoRepeat, true);
+  assert.equal(app.state().failure.code, "ACCOUNT_RETRY_EXHAUSTED");
+  assert.equal(app.state().failure.stopAutoRepeat, false);
 });

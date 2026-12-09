@@ -32,12 +32,12 @@ const {
 const {
   createNonRetryableError,
   getSafetyNumber,
-  gotoWithSiteRetry,
   isRetryableSiteError,
   markSiteError,
   resetPageState,
   withSiteRetry,
 } = require("../../utils/site-safety");
+const { gotoCheonyuWithRetry, observeCheonyuRateLimit, waitForCheonyuCooldown } = require("./request-limiter");
 
 const {
   logCheonyuWarn,
@@ -134,6 +134,7 @@ const CHEONYU_SITE = {
       productLink: 'a.pLink[href*="/product/view.html?qIDX="]',
       productName: ".m_pdt_list_name",
       consumerPrice: ".m_pdt_list_icon .sale",
+      optionBadge: '.m_pdt_list_icon img[src*="/btn_option.gif"]',
       productImage: "a.pLink img",
       soldOut: ".soldout_bg",
       addButton: "#btn_addCart",
@@ -179,6 +180,7 @@ async function gotoCheonyuSafely(
     maxAttempts = null,
     waitUntil = "domcontentloaded",
     acceptReadySelectorAfterNavigationError = true,
+    listRequest = false,
   } = {},
 ) {
   const attempts =
@@ -192,9 +194,10 @@ async function gotoCheonyuSafely(
     10,
   );
 
-  return gotoWithSiteRetry(page, url, {
+  return gotoCheonyuWithRetry(page, url, {
     label: `[CHEONYU] ${label}`,
     signal,
+    listRequest,
     maxAttempts: attempts,
     timeoutMs: config.navigationTimeoutMs,
     waitUntil,
@@ -277,7 +280,7 @@ async function loginCheonyuSteps(
 
     if ((await locator.count()) < 1) continue;
     await diagnostics?.beforeSubmit();
-    throwIfAborted(signal);
+    await waitForCheonyuCooldown(signal);
 
     const [loginResponse] = await Promise.all([
       page.waitForResponse(
@@ -302,6 +305,7 @@ async function loginCheonyuSteps(
       locator.click({ noWaitAfter: true }),
     ]);
 
+    observeCheonyuRateLimit(loginResponse);
     throwIfAborted(signal);
     if (loginResponse.status() >= 400) {
       diagnostics?.afterResponse(loginResponse);
@@ -375,9 +379,10 @@ async function loginCheonyuSteps(
     page,
     verificationUrl,
     config,
-    verifyOnCart ? "로그인 확인 및 장바구니" : verifyOnBrands ? "로그인 확인 및 브랜드 목록" : "로그인 확인 및 상품 목록",
+    verifyOnCart ? "로그인 확인 및 장바구니" : verifyOnHome ? "로그인 확인 및 메인 페이지"
+      : verifyOnBrands ? "로그인 확인 및 브랜드 목록" : "로그인 확인 및 상품 목록",
     signal,
-    { readySelector: verificationReadySelector },
+    { readySelector: verificationReadySelector, listRequest: !verifyOnCart && !verifyOnHome },
   );
 
   let verificationHtml;
@@ -418,6 +423,7 @@ async function loginCheonyuSteps(
 
 /** 로그인 시도와 결과를 실제 페이지의 프록시·세션에 연결해 남긴다. */
 async function loginCheonyu(page, config, signal, options) {
+  await waitForCheonyuCooldown(signal);
   recordDiagnostic("login-start", describeDiagnosticPage(page));
   const diagnostics = beginLoginDiagnostics(page, config, CHEONYU_SITE.selectors.login);
   const rejection = watchLoginRejection(page);
@@ -711,7 +717,7 @@ async function detectCatalog(page, config, signal) {
   }
 
   if (canReuseCurrentPage) {
-    logCheonyuSuccess("[PAGE DETECT] 로그인 후 열린 상품 목록 1페이지 재사용");
+    logCheonyuSuccess("[PAGE DETECT] 현재 상품 목록 1페이지 재사용");
   } else {
     await gotoCheonyuSafely(
       page,
@@ -721,6 +727,7 @@ async function detectCatalog(page, config, signal) {
       signal,
       {
         readySelector,
+        listRequest: true,
       },
     );
   }
@@ -844,7 +851,7 @@ function parseListHtml(html, pageNo, config) {
     const isSoldOut =
       item.find(selectors.soldOut).length > 0 ||
       item.closest(selectors.soldOut).length > 0;
-    const hasOptionHint = item.find('.m_pdt_list_icon img[src*="/btn_option.gif"]').length > 0;
+    const hasOptionHint = item.find(selectors.optionBadge).length > 0;
     const hasAddButton = item.find(selectors.addButton).length > 0;
     const hasCountInput = item.find(selectors.countInput).length > 0;
     const cartAddable = !isSoldOut && hasAddButton && hasCountInput;
@@ -886,35 +893,23 @@ function parseListHtml(html, pageNo, config) {
   return candidates;
 }
 
-/** 한 상품 목록 페이지에서 장바구니 담기 가능한 상품을 추출한다. */
-async function collectListCandidates(
-  page,
-  pageNo,
-  config,
-  cachedHtml = null,
-  signal,
-) {
+async function readCheonyuListHtml(page, pageNo, config, signal) {
   const selectors = CHEONYU_SITE.selectors.list;
   const listUrl = buildListUrl(pageNo, config);
-  let html = cachedHtml;
+  const readySelector = config.saleStatusOnly ? 'li a[href*="/product/view.html"]'
+    : `${selectors.productCheck}, ${selectors.productLink}`;
+  logCheonyuInfo(`[LIST ${pageNo}] 이동: ${listUrl}`);
+  await gotoCheonyuSafely(page, listUrl, config, `${pageNo}페이지 목록`, signal, {
+    readySelector,
+    listRequest: true,
+    acceptReadySelectorAfterNavigationError: !config.saleStatusOnly,
+  });
+  return page.content();
+}
 
-  if (!html) {
-    logCheonyuInfo(`[LIST ${pageNo}] 이동: ${listUrl}`);
-
-    await gotoCheonyuSafely(
-      page,
-      listUrl,
-      config,
-      `${pageNo}페이지 목록`,
-      signal,
-      {
-        readySelector: `${selectors.productCheck}, ${selectors.productLink}`,
-      },
-    );
-
-    html = await page.content();
-  }
-
+/** 한 상품 목록 페이지에서 장바구니 담기 가능한 상품을 추출한다. */
+async function collectListCandidates(page, pageNo, config, cachedHtml = null, signal) {
+  const html = cachedHtml || await readCheonyuListHtml(page, pageNo, config, signal);
   const candidates = parseListHtml(html, pageNo, config);
   const targets = candidates
     .filter(
@@ -2241,23 +2236,17 @@ function parsePopupHtml(html) {
 }
 
 
-/** 상세 수집은 재고가 확인된 옵션 상품도 장바구니에서 바코드를 읽는다. */
+/** 팝업 재고를 보완하거나 단기 갱신에서 미확인 옵션 바코드를 읽을 상품을 고른다. */
 function getCheonyuCartFallbackProductIds({
-  collectionMode,
   selectableProducts = [],
   popupOptionRows = [],
   completePopupProductIds = [],
   knownOptionBarcodes = null,
 }) {
   const completeIds = new Set(completePopupProductIds.map(String));
-  const optionProductIds = new Set(
-    popupOptionRows.filter((row) => row.hasOption === true)
-      .map((row) => String(row.productId)),
-  );
   return selectableProducts
     .map((product) => String(product.productId || ""))
     .filter((productId) => !completeIds.has(productId) ||
-      (collectionMode === "detail" && optionProductIds.has(productId)) ||
       (knownOptionBarcodes && popupOptionRows.some(row =>
         String(row.productId) === productId && row.hasOption && row.selectable &&
         !knownOptionBarcodes.has(`${productId}:${row.optionId}`))));
@@ -3147,6 +3136,7 @@ async function resetCheonyuBulkListPage(
     `${pageNo}페이지 하드 리셋`,
     signal,
     {
+      listRequest: true,
       readySelector: config.inventoryBest === "popular" ? "" :
         `${CHEONYU_SITE.selectors.list.productCheck}, ` +
         `${CHEONYU_SITE.selectors.list.productLink}`,
@@ -3319,6 +3309,7 @@ async function clickBulkCartAndConfirm(
           selectionStableAt = performance.now();
           logCheonyuInfo(`[BULK ${pageNo}] 상품번호 ${productId} 옵션 확인` +
             (attempt > 1 ? ` (${attempt}차 시도)` : ""));
+          await waitForCheonyuCooldown(signal);
           clickStartedAt = performance.now();
           await page.evaluate(id => {
             window.fnCheckCartIn("", "", "", `inIDX=${encodeURIComponent(id)}&inCount=1`);
@@ -3433,6 +3424,7 @@ async function clickBulkCartAndConfirm(
             (attempt > 1 ? ` (${attempt}차 시도)` : ""),
           );
 
+        await waitForCheonyuCooldown(signal);
         clickStartedAt = performance.now();
 
         await bulkButton.click({
@@ -3584,6 +3576,12 @@ async function clickBulkCartAndConfirm(
         }
         if (openByProductId) {
           const productId = String(activeRequestedProducts[0].productId);
+          if (config.requireObservedPopupStock && popupOptionRows.some(row =>
+            parseObservedCheonyuStock(row.rawMaxStock) !== row.maxStock)) {
+            throw markSiteError(new Error(`상품번호 ${productId}의 팝업에 유효한 재고 수량이 없습니다.`), {
+              retryable: false, code: "CHEONYU_POPUP_STOCK_INVALID", stage: "cheonyu-popup",
+            });
+          }
           if (!popupOptionRows.length || popupOptionRows.some(row =>
             row.productId !== productId || !row.complete || row.productMatchMode !== "dom-id" ||
             !row.explicitProductIds.includes(productId))) {
@@ -3792,7 +3790,6 @@ async function clickBulkCartAndConfirm(
           .map((product) => String(product.productId || ""));
         const cartFallbackProductIds = getCheonyuCartFallbackProductIds({
           knownOptionBarcodes: config.knownOptionBarcodes,
-          collectionMode: config.collectionMode,
           selectableProducts: selectableRequestedProducts,
           popupOptionRows,
           completePopupProductIds,
@@ -4733,6 +4730,7 @@ async function bulkAddPages(
 async function collectCheonyuRestockPopup(page, product, config, signal) {
   throwIfAborted(signal);
   await closeCheonyuOptionPopup(page);
+  await waitForCheonyuCooldown(signal);
   const clicked = await page.evaluate(productId => {
     const anchors = Array.from(document.querySelectorAll('a[href*="/product/view.html"]'));
     const matches = anchors.filter(element => {
@@ -4806,6 +4804,7 @@ module.exports = {
   parseAndPreparePopupOptions,
   resetCheonyuPopupWorkloadTracker,
   parseTotalProductCount,
+  readCheonyuListHtml,
   resolvePageRange,
   addProductsFromListPagesToCart,
 };

@@ -3,7 +3,10 @@
 
 const cheerio = require("cheerio");
 const { classifyCheonyuOptionRows, isExplicitNoOptionName, parseObservedCheonyuStock } = require("./option-classification");
+const { readCheonyuDetailOptionBarcodes } = require("./detail-option-barcodes");
 const { describeDiagnosticContext } = require("../../utils/collection-diagnostics");
+const { classifyCollectionFailure } = require("../../utils/collection-failure");
+const { verifyProductImages } = require("../../utils/product-image-verification");
 const { toAbsoluteUrl, pickByIncludes } = require("../shared/parsing");
 const { normalizeCategoryId } = require("../../utils/product-schema");
 const {
@@ -20,7 +23,6 @@ const {
 } = require("../../utils/inventory");
 const {
   getSafetyNumber,
-  gotoWithSiteRetry,
   isRetryableSiteError,
   markSiteError,
   replacePage,
@@ -28,6 +30,7 @@ const {
   sleepWithSignal,
   withSiteRetry,
 } = require("../../utils/site-safety");
+const { gotoCheonyuWithRetry } = require("./request-limiter");
 
 // 상세 본문 ID가 바뀌어도 탭·상세정보 표와의 관계로 이미지 영역을 찾는다.
 const DETAIL_IMAGE_CONTAINERS = [
@@ -216,15 +219,15 @@ function isThumbnailImageUrl(value) {
  * 대표 이미지 selector와 상품번호가 포함된 이미지 URL을 함께 확인한다.
  * 천유 상품 대표 이미지는 /_DATA/product/.../{productId}_*.jpg 형태도 사용한다.
  */
-function parseMainImageUrls($, productId, config) {
+function parseMainImageUrls($, productId, imageBaseUrl) {
   const urls = [];
 
   $(CHEONYU_DETAIL.selectors.mainImages).each((_, image) => {
-    urls.push(...getImageCandidateUrls($, image, config.baseUrl));
+    urls.push(...getImageCandidateUrls($, image, imageBaseUrl));
   });
 
   $("#productView img").each((_, image) => {
-    const candidates = getImageCandidateUrls($, image, config.baseUrl);
+    const candidates = getImageCandidateUrls($, image, imageBaseUrl);
 
     for (const url of candidates) {
       if (
@@ -527,6 +530,11 @@ function parseSpecialMark($, baseUrl) {
 function parseDetailHtml(html, product, config) {
   const $ = cheerio.load(html);
   const selectors = CHEONYU_DETAIL.selectors;
+  const verifyImages = config.collectionKind === "newProducts";
+  const productPageUrl = product.productUrl || config.baseUrl;
+  const imageBaseUrl = verifyImages
+    ? toAbsoluteUrl($("base[href]").first().attr("href"), productPageUrl) || productPageUrl
+    : config.baseUrl;
 
   const categoryDepth1 = normalizeWhitespace($(selectors.category1).first().text());
   const categoryDepth2 = normalizeWhitespace($(selectors.category2).first().text());
@@ -553,13 +561,13 @@ function parseDetailHtml(html, product, config) {
       .map((_, element) =>
         toAbsoluteUrl(
           extractChangeImgUrl($(element).attr("onmouseover")),
-          config.baseUrl,
+          imageBaseUrl,
         ),
       )
       .get()
       .concat(
         $(selectors.smallPhotoImages)
-          .map((_, element) => getImageCandidateUrls($, element, config.baseUrl))
+          .map((_, element) => getImageCandidateUrls($, element, imageBaseUrl))
           .get()
           .flat(),
       ),
@@ -569,7 +577,7 @@ function parseDetailHtml(html, product, config) {
     ...parseMainImageUrls(
       $,
       String(product.productId || productNo || ""),
-      config,
+      imageBaseUrl,
     ),
     ...thumbnailImageUrls.filter(
       (url) => !isThumbnailImageUrl(url),
@@ -581,15 +589,16 @@ function parseDetailHtml(html, product, config) {
   const introSelector = hasIntroContainer
     ? selectors.introImages
     : selectors.legacyIntroImages;
-  const introImageUrls = unique(
-    $(introSelector)
-      .filter((_, image) => !$(image).closest(selectors.excludedIntroImageAreas).length)
-      .map((_, image) => getImageCandidateUrls($, image, config.baseUrl, {
-        allowExtensionless: hasIntroContainer,
-      }))
-      .get()
-      .flat(),
-  );
+  const introImageCandidates = $(introSelector)
+    .filter((_, image) => !$(image).closest(selectors.excludedIntroImageAreas).length)
+    .toArray()
+    .map(image => getImageCandidateUrls($, image, imageBaseUrl, { allowExtensionless: hasIntroContainer }));
+  const introImageUrls = unique(introImageCandidates.flat());
+  // In the verified paths each HTML image contributes at most one URL. Lazy
+  // attributes and responsive variants are alternatives for that same position.
+  const descriptionImageCandidates = verifyImages
+    ? introImageCandidates.map(urls => unique(urls).filter(url => !isThumbnailImageUrl(url))).filter(urls => urls.length)
+    : undefined;
 
   const specRows = parseSpecRows($, selectors.detailSpecRows);
   const detailSpecRaw = Object.fromEntries(
@@ -653,6 +662,7 @@ function parseDetailHtml(html, product, config) {
     /** 백엔드 상품 이미지 구조의 원본 필드다. */
     mainImageUrls,
     detailImageUrls: introImageUrls,
+    ...(descriptionImageCandidates && { descriptionImageCandidates }),
     thumbnailImageUrls,
     introImageUrls,
     images: {
@@ -753,7 +763,7 @@ async function collectCheonyuDetails(
   async function tripCircuit(error) {
     if (circuitError) return circuitError;
 
-    circuitError = createCheonyuCircuitError(error);
+    circuitError = isCheonyuBlockingError(error) ? createCheonyuCircuitError(error) : error;
 
     onProgress({
       stage: "blocked",
@@ -786,7 +796,7 @@ async function collectCheonyuDetails(
         async () => {
           await waitForDetailRequestSlot();
 
-          const response = await gotoWithSiteRetry(
+          const response = await gotoCheonyuWithRetry(
             worker.page,
             product.productUrl,
             {
@@ -831,6 +841,21 @@ async function collectCheonyuDetails(
             );
           }
 
+          if (config.collectionKind === "newProducts") {
+            onProgress({ stage: "image-verification", productId: product.productId,
+              message: `천유 상품 ${product.productId}의 이미지 파일을 확인합니다.` });
+            detail.imageVerification = await verifyProductImages(worker.page, detail, product, workerSignal);
+            const fields = detail.imageVerification.fields;
+            detail.mainImageUrlsText = fields.imageUrls?.join(" | ") || "";
+            detail.thumbnailImageUrlsText = fields.thumbnailUrl || "";
+            detail.introImageUrlsText = fields.descriptionImageUrls?.join(" | ") || "";
+          }
+          if (detail.detailOptionKind !== "single" && config.collectionMode === "detail" && !config.anonymousCollection) {
+            detail.detailOptionBarcodes = await readCheonyuDetailOptionBarcodes(worker.page, {
+              productId: detail.productId,
+              signal: workerSignal,
+            });
+          }
           return detail;
         },
         {
@@ -839,7 +864,7 @@ async function collectCheonyuDetails(
           diagnosticDetails: { ...describeDiagnosticContext(context), productId: product.productId },
           signal: workerSignal,
           shouldRetry: async (error) => {
-            if (isCheonyuBlockingError(error)) {
+            if (classifyCollectionFailure(error).stopAutoRepeat) {
               await tripCircuit(error);
               return false;
             }
@@ -889,7 +914,7 @@ async function collectCheonyuDetails(
     } catch (error) {
       lastError = error;
 
-      if (isCheonyuBlockingError(lastError)) {
+      if (classifyCollectionFailure(lastError).stopAutoRepeat) {
         await tripCircuit(lastError);
       }
 

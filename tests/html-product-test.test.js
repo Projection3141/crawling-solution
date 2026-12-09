@@ -6,7 +6,7 @@ const os = require('node:os');
 const path = require('node:path');
 const http = require('node:http');
 const zlib = require('node:zlib');
-const { createHtmlProductTester, productUrl, requestHtml, parseProduct, browserSample } = require('../electron/html-product-test');
+const { createHtmlProductTester, productUrl, requestHtml, parseProduct, browserSample, findBaseline } = require('../electron/html-product-test');
 const html = `<html><body><div id="productView"><div class="info_wrap"><div class="pdt_name"><span>원본 상품</span></div></div><div class="pdt-top-info"><span class="info-number">93060</span><span class="info-number">8801234567890</span></div><div class="pdt_code"><div class="pdt_code_last"><strong>1,000</strong></div></div><div id="viewContent"><img data-src="https://image1.cheonyu.com/detail.jpg"></div></div></body></html>`;
 async function fixture(t, fetchHtml, sampleBrowser) {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'html-product-fixture-'));
@@ -22,6 +22,35 @@ async function fixture(t, fetchHtml, sampleBrowser) {
 test('상품 URL만 허용하고 중복 ID·다른 호스트·인증·HTTP·임의 경로를 거절한다', () => {
   assert.equal(productUrl('93060').id, '93060');
   for (const url of ['https://evil.test/product/view.html?qIDX=1', 'http://www.cheonyu.com/product/view.html?qIDX=1', 'https://www.cheonyu.com/product/view.html?qIDX=1&qIDX=2', 'https://x:y@www.cheonyu.com/product/view.html?qIDX=1', 'https://www.cheonyu.com/member/login.html?qIDX=1', '0']) assert.throws(() => productUrl(url));
+});
+
+test('HTML 비교가 버전 폴더 안의 통합 아카이브를 읽는다', async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'html-versioned-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const folder = path.join(root, 'v1.7.2');
+  await fs.mkdir(folder);
+  const file = path.join(folder, 'archive.json');
+  await fs.writeFile(file, JSON.stringify({ cheonyu: [{ id: '93060' }] }));
+  assert.equal((await findBaseline(root, '93060')).file, file);
+});
+
+test('DataImpulse HTML 요청과 브라우저 비교는 실행 하나의 연결을 공유한다', async t => {
+  const { directory } = await fixture(t);
+  const profile = { server: 'http://gw.dataimpulse.com:823', username: 'fixture', password: 'fixture-password' };
+  const direct = [], comparisons = [];
+  const tester = createHtmlProductTester({
+    getProxy: () => profile, archiveDirectory: directory, diagnosticDirectory: directory,
+    fetchHtml: async (_url, { proxy }) => { direct.push(proxy); return { html, statusCode: 200 }; },
+    sampleBrowser: async (_target, { proxy }) => { comparisons.push(proxy); return { available: false }; },
+  });
+  for (let i = 0; i < 2; i++) {
+    const result = await tester.run({ url: '93060', proxyProfileId: 'fixture', compareBrowser: true });
+    assert.equal(result.success, true);
+    assert.equal(direct[i], comparisons[i]);
+    assert.notEqual(direct[i].server, profile.server);
+    assert.doesNotMatch(JSON.stringify(result), /fixture-password/);
+  }
+  assert.notEqual(direct[0].server, direct[1].server);
 });
 
 test('프록시 없이는 HTML 요청·브라우저·진단 파일 작업을 시작하지 않는다', async (t) => {

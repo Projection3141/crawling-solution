@@ -1,21 +1,21 @@
+const { canUseAccountForMall } = require("../src/config");
 const { createCollectionProxy, inferProxyProvider } = require("../src/utils/collection-proxy");
+const { classifyCollectionFailure } = require("../src/utils/collection-failure");
 const { isAbortError, sleepWithSignal } = require("../src/utils/site-safety");
 
 /** Snapshot registered accounts for this run, deduplicating by actual login ID. */
 function getRetryAccounts(config, input = []) {
     const accounts = new Map();
-    const sources = [
-        { accountId: config.accountId, accountPw: config.accountPw, accountName: config.accountName,
-            localCredentialId: config.localCredentialId },
-        ...(Array.isArray(input) ? input : []),
-    ];
+    const sources = [config, ...(Array.isArray(input) ? input : [])];
     for (const source of sources) {
         if (!source || (source.mall && source.mall !== config.mall)) continue;
+        if (!canUseAccountForMall(source.accountMall, config.mall)) continue;
         const accountId = String(source.accountId || "").trim();
         const accountPw = String(source.accountPw || "");
         if (!accountId || !accountPw || accounts.has(accountId)) continue;
         accounts.set(accountId, {
             accountId, accountPw,
+            accountMall: source.accountMall ?? "",
             accountName: String(source.accountName || "등록 계정"),
             localCredentialId: String(source.localCredentialId || ""),
         });
@@ -23,12 +23,11 @@ function getRetryAccounts(config, input = []) {
     return [...accounts.values()];
 }
 
-/** Keep the assigned scope and settings; only replace credentials and the provider session. */
+/** Keep the task's DataImpulse assignment when replacing an account. */
 function createRetryConfig(config, account) {
     const renew = proxy => {
         const provider = inferProxyProvider(proxy?.server);
-        return ["decodo", "dataimpulse"].includes(provider)
-            ? createCollectionProxy(proxy, !config.anonymousCollection, provider) : proxy;
+        return provider === "decodo" ? createCollectionProxy(proxy, !config.anonymousCollection, provider) : proxy;
     };
     return {
         ...config,
@@ -53,8 +52,11 @@ async function runWithAccountRetry({ config, accounts, signal, runAttempt, acqui
             try {
                 return await runAttempt(current, attempt);
             } catch (error) {
-                if (signal?.aborted || isAbortError(error)) throw error;
+                const failure = classifyCollectionFailure(error);
+                if (failure.kind !== "cart-state" && (signal?.aborted || isAbortError(error))) throw error;
                 onFailure({ error, config: current, attempt });
+                // A login deadline may pass without a response. A refusal or unsafe cart must stop the run.
+                if (failure.stopAutoRepeat && failure.kind !== "site-login-timeout") throw error;
                 // runAttempt has closed its browser before releasing the account/cart lease.
                 release();
                 const remaining = accounts.filter(account => !attempted.has(account.accountId));

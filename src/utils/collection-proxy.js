@@ -3,8 +3,12 @@ const { performance } = require("node:perf_hooks");
 const { createDecodoProxy, monitorDecodoSession, STICKY_MINUTES } = require("./decodo");
 
 const PROVIDER_LABELS = { decodo: "Decodo", dataimpulse: "DataImpulse", other: "기타 / 기존 ISP" };
-// Do not reuse a port while another local run's provider session may still be alive.
 const reservedPorts = new Map();
+// Keep a running task's port leased even after the provider refreshes its IP.
+const releaseStickyPort = new FinalizationRegistry(port => {
+  reservedPorts.set(port, performance.now() + (STICKY_MINUTES + 1) * 60000);
+});
+const dataImpulseTasks = new WeakMap();
 
 function inferProxyProvider(server) {
   try {
@@ -30,14 +34,13 @@ function validateProxyProvider(proxy, provider = inferProxyProvider(proxy?.serve
   return provider;
 }
 
-function reserveStickyPort(previousPort) {
+function pickStickyPort(previousPort) {
   const now = performance.now();
   for (const [port, expiresAt] of reservedPorts) if (expiresAt <= now) reservedPorts.delete(port);
   const start = randomInt(10000, 20001);
   for (let offset = 0; offset <= 10000; offset++) {
     const port = 10000 + (start - 10000 + offset) % 10001;
     if (port !== Number(previousPort) && !reservedPorts.has(port)) {
-      reservedPorts.set(port, now + (STICKY_MINUTES + 1) * 60000);
       return String(port);
     }
   }
@@ -46,6 +49,7 @@ function reserveStickyPort(previousPort) {
 
 function createCollectionProxy(proxy, sticky = false, provider = inferProxyProvider(proxy?.server)) {
   if (!proxy) throw new Error("Decodo 또는 DataImpulse 프록시를 선택하세요.");
+  if (isDataImpulseTaskProxy(proxy)) return proxy;
   validateProxyProvider(proxy, provider);
   if (provider === "decodo") return createDecodoProxy(proxy, sticky);
   if (provider !== "dataimpulse") throw new Error("새 수집에는 Decodo gate.decodo.com:7000 또는 DataImpulse gw.dataimpulse.com:823을 등록하세요.");
@@ -55,19 +59,41 @@ function createCollectionProxy(proxy, sticky = false, provider = inferProxyProvi
     .filter(param => !/^(sessid|sessttl)\./i.test(param));
   if (!login) throw new Error("DataImpulse 프록시 ID를 입력하세요.");
   // sessid alone defaults to ~30 minutes. Use the documented sticky port + TTL instead.
-  url.port = sticky ? reserveStickyPort(url.port) : "823";
+  url.port = sticky ? pickStickyPort(url.port) : "823";
   if (sticky) params.push(`sessttl.${STICKY_MINUTES}`);
-  return { ...proxy, server: url.origin, username: login + (params.length ? `__${params.join(";")}` : "") };
+  const connection = { ...proxy, server: url.origin, username: login + (params.length ? `__${params.join(";")}` : "") };
+  if (sticky) {
+    const port = Number(url.port);
+    reservedPorts.set(port, Infinity);
+    releaseStickyPort.register(connection, port);
+  }
+  return connection;
 }
 
-function monitorCollectionSession(context, onFailure, provider = "decodo", options = {}) {
+function isDataImpulseTaskProxy(proxy) {
+  return dataImpulseTasks.has(proxy);
+}
+
+function ensureDataImpulseTaskProxy(proxy, provider = inferProxyProvider(proxy?.server)) {
+  if (!proxy || isDataImpulseTaskProxy(proxy) ||
+      (provider !== "dataimpulse" && inferProxyProvider(proxy.server) !== "dataimpulse")) return proxy;
+  const assigned = createCollectionProxy(proxy, true, "dataimpulse");
+  dataImpulseTasks.set(assigned, {});
+  return assigned;
+}
+
+function monitorCollectionSession(context, onFailure, provider = "decodo", { taskProxy, ...options } = {}) {
   if (!["decodo", "dataimpulse"].includes(provider)) throw new Error("지원하지 않는 스티키 공급자입니다.");
   return monitorDecodoSession(context, onFailure, {
     ...options,
     providerLabel: PROVIDER_LABELS[provider],
     checkUrl: provider === "dataimpulse" ? "https://api.ipify.org?format=json" : "https://ip.decodo.com/json",
     errorCode: provider === "dataimpulse" ? "DATAIMPULSE_SESSION_LOST" : "DECODO_SESSION_LOST",
+    ...(isDataImpulseTaskProxy(taskProxy) && { sessionState: dataImpulseTasks.get(taskProxy) }),
   });
 }
 
-module.exports = { PROVIDER_LABELS, inferProxyProvider, validateProxyProvider, createCollectionProxy, monitorCollectionSession };
+module.exports = {
+  PROVIDER_LABELS, inferProxyProvider, validateProxyProvider, createCollectionProxy, monitorCollectionSession,
+  ensureDataImpulseTaskProxy, isDataImpulseTaskProxy,
+};

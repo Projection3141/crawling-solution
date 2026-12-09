@@ -16,8 +16,7 @@
     let progress = {};
 
     function cheonyuAccounts() {
-      return getAccounts().filter(account => (!account.mall || account.mall === "cheonyu") &&
-        account.loginId && account.password);
+      return getAccounts().filter(account => account.loginId && account.password);
     }
 
     function accountOrder() {
@@ -102,6 +101,7 @@
         accountPw: account.password,
         accountName: account.name,
         localCredentialId: account.id,
+        accountMall: account.mall || "",
       }));
       if (!accounts.length) {
         status.textContent = "등록한 천유 계정을 선택하세요.";

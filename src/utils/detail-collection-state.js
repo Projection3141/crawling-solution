@@ -6,6 +6,7 @@ const path = require("node:path");
 const { randomUUID } = require("node:crypto");
 const {
   ARCHIVE_DIRECTORY,
+  lookupArchiveProducts,
 } = require("./product-archive");
 
 const DETAIL_STATE_SCHEMA_VERSION = 1;
@@ -86,6 +87,9 @@ function normalizeProductState(key, value = {}) {
       lastDetailSuccessAt:
         normalizeText(value.lastDetailSuccessAt) || null,
       lastDetailError: normalizeText(value.lastDetailError),
+      ...(Object.hasOwn(value, "pendingTranslationRunId") && {
+        pendingTranslationRunId: normalizeText(value.pendingTranslationRunId) || null,
+      }),
     },
   };
 }
@@ -273,6 +277,7 @@ function recordDetailAttempts({
   mall,
   products = [],
   attemptedAt = new Date().toISOString(),
+  newProductTranslationRunId,
 } = {}) {
   return runWithDetailStateLock(async () => {
     const state = await readStateUnlocked();
@@ -300,6 +305,9 @@ function recordDetailAttempts({
       };
 
       existing.lastDetailAttemptAt = attemptedAt;
+      if (newProductTranslationRunId || !Object.hasOwn(existing, "pendingTranslationRunId")) {
+        existing.pendingTranslationRunId = newProductTranslationRunId || null;
+      }
       existing.detailStatus = "pending";
       existing.detailStatusSource = "collector";
       existing.lastDetailError = "";
@@ -322,6 +330,7 @@ function recordDetailOutcomes({
   mall,
   detailItems = [],
   completedAt = new Date().toISOString(),
+  completedTranslations = new Map(),
 } = {}) {
   return runWithDetailStateLock(async () => {
     const state = await readStateUnlocked();
@@ -354,6 +363,12 @@ function recordDetailOutcomes({
           ? "천유 상세 소비자가를 확인하지 못했습니다."
           : "");
       const succeeded = detailError === "";
+
+      if (completedTranslations.has(productId)) {
+        // Another run may have queued a newer observation while this translation was in flight.
+        if ((existing.pendingTranslationRunId || null) !== completedTranslations.get(productId)) continue;
+        existing.pendingTranslationRunId = null;
+      }
 
       existing.lastDetailAttemptAt =
         existing.lastDetailAttemptAt || completedAt;
@@ -394,10 +409,32 @@ function readDetailCollectionState() {
   return runWithDetailStateLock(async () => cloneJson(await readStateUnlocked()));
 }
 
+async function getPendingNewProductTranslations(listedProducts, freshDetails) {
+  if (!listedProducts.length) return [];
+  const freshIds = new Set(freshDetails.map(item => String(item.productId)));
+  const state = await readDetailCollectionState();
+  const candidates = listedProducts.map(item => state.products[createProductKey("cheonyu", item.productId)])
+    .filter(item => {
+      if (!item || freshIds.has(item.productId) || item.detailStatus === "failed") return false;
+      if (Object.hasOwn(item, "pendingTranslationRunId")) return Boolean(item.pendingTranslationRunId);
+      return item.detailStatus === "pending" && item.lastDetailAttemptAt && !item.lastDetailSuccessAt;
+    });
+  if (!candidates.length) return [];
+  const archived = await lookupArchiveProducts(candidates.map(item => ({ site: "cheonyu", id: item.productId })));
+  return candidates.flatMap((item, index) => {
+    const product = archived[index];
+    if (!product?.nameKo) return [];
+    // Older state did not distinguish a saved detail awaiting translation from an interrupted list observation.
+    if (!item.pendingTranslationRunId && !(product.descriptionImageUrls?.length || product.barcode || product.specs?.length)) return [];
+    return [{ product, requestId: item.pendingTranslationRunId || null }];
+  });
+}
+
 module.exports = {
   DETAIL_DATA_SCHEMA_VERSION,
   DETAIL_STATE_PATH,
   createProductKey,
+  getPendingNewProductTranslations,
   observeDetailProducts,
   readDetailCollectionState,
   recordDetailAttempts,

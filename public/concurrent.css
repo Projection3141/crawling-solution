@@ -56,6 +56,47 @@
   margin-top: 16px;
 }
 
+.cheonyu-lifecycle-run .section-kicker {
+  margin-bottom: 4px;
+  color: var(--muted);
+  font-size: 0.78rem;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
+
+.cheonyu-lifecycle-run .metric-card {
+  min-height: 0;
+  padding: 12px 14px;
+}
+
+.cheonyu-lifecycle-run .metric-card span {
+  margin-bottom: 6px;
+}
+
+.cheonyu-lifecycle-run .status-header:has(+ .progress-bar[hidden]) {
+  margin-bottom: 16px;
+}
+
+.run-checkpoint,
+.run-retry-history {
+  margin: 0 0 14px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface-muted);
+  padding: 10px 14px;
+  overflow-wrap: anywhere;
+  line-height: 1.5;
+}
+
+.run-retry-history summary {
+  cursor: pointer;
+  font-weight: 700;
+}
+
+.run-retry-history p {
+  margin: 8px 0 0;
+}
+
 .run-card .form-actions {
   margin-top: 18px;
   flex-wrap: wrap;

@@ -26,12 +26,14 @@ const {
 const {
   readProductArchive,
   updateProductArchive,
+  lookupArchiveProducts,
 } = require("./utils/product-archive");
 const { getProductSourceMall } = require("./utils/product-schema");
 const { isFullCatalogRequested, getCompletedFullCatalogScan } = require("./utils/full-catalog-scan");
 const {
   observeDetailProducts,
   recordDetailOutcomes,
+  getPendingNewProductTranslations,
 } = require("./utils/detail-collection-state");
 
 const ADAPTERS = {
@@ -159,7 +161,7 @@ const CSV_HEADERS = {
 };
 
 /** 번역 입력에 사용할 상품·옵션 row를 생성한다. */
-function createTranslationInput(result, collectionMode) {
+function createTranslationInput(result, collectionMode, collectedProducts) {
   const inventoryItems = Array.isArray(result.inventoryItems)
     ? result.inventoryItems
     : [];
@@ -181,6 +183,7 @@ function createTranslationInput(result, collectionMode) {
       ])
       .filter(([id]) => Boolean(id)),
   );
+  const specsById = new Map(collectedProducts.map(product => [product.id, product.specs]));
   const inventoryIds = new Set();
   const rows = [];
 
@@ -195,6 +198,7 @@ function createTranslationInput(result, collectionMode) {
       continue;
     }
 
+    const specs = !inventoryIds.has(productId) && specsById.get(productId);
     inventoryIds.add(productId);
     const sourceItem = sourceMap.get(productId) || {};
     const normalizedName = String(
@@ -219,6 +223,8 @@ function createTranslationInput(result, collectionMode) {
       ...item,
       productId,
       normalizedName,
+      descriptionKo: sourceItem.descriptionKo || item.descriptionKo,
+      ...(specs?.length ? { specs } : {}),
     });
   }
 
@@ -231,6 +237,7 @@ function createTranslationInput(result, collectionMode) {
     rows.push({
       ...item,
       productId,
+      specs: specsById.get(productId) || item.specs,
       normalizedName: String(
         item?.normalizedName ||
           item?.nameKo ||
@@ -254,9 +261,18 @@ function createTranslationInput(result, collectionMode) {
 }
 
 /** 선택한 쇼핑몰 adapter를 실행하고 공통 CSV/JSON 파일을 저장한다. */
-async function runCollection(
+async function runCollection(config, options) {
+  if (config.mall === "cheonyu" && config.collectionKind === "changes" && config.changeType === "soldOut") {
+    const { withSoldOutCheckpoint } = require("./utils/sold-out-checkpoint");
+    return withSoldOutCheckpoint(config, options, checkpoint => runCollectionAttempt(config, options, checkpoint));
+  }
+  return runCollectionAttempt(config, options);
+}
+
+async function runCollectionAttempt(
   config,
   { runId, onProgress = () => { }, signal, openAi, browserType, workerConfigs, popularSurplusSnapshot, onWorkerLoginTimeout },
+  soldOutCheckpoint,
 ) {
   throwIfAborted(signal);
   const collectedData = config.inventoryOnly ? keepInventoryData : config.consumerPriceOnly
@@ -306,6 +322,32 @@ async function runCollection(
 
     return conversionSnapshotPromise;
   };
+
+  const saveGeneralCheckpoint = async ({ completedPages, pageRange, coverage, soldOutPage, cycleNo }) => {
+    await writeJsonAtomically(files.resultJson, Array.from(cycleArchivedProducts.values()));
+    if (soldOutPage) await soldOutCheckpoint.savePage(cycleNo, pageRange, soldOutPage);
+    for (const pageNo of completedPages) generalSavedPages.add(pageNo);
+    const savedPages = Array.from(generalSavedPages).sort((a, b) => a - b);
+    const pageStart = Number(pageRange?.pageStart) || Number(config.pageStart) || 1;
+    const pageEnd = Number(pageRange?.pageEnd) || Number(config.pageEnd) || savedPages.at(-1) || pageStart;
+    const reverse = config.mall === "cheonyu" && config.collectionKind !== "changes" && config.pageOrder === "reverse";
+    let savedThroughPage = null;
+    for (let candidate = reverse ? pageEnd : pageStart;
+      reverse ? candidate >= pageStart : candidate <= pageEnd;
+      candidate += reverse ? -1 : 1) {
+      if (!generalSavedPages.has(candidate)) break;
+      savedThroughPage = candidate;
+    }
+    const savedCheckpoint = {
+      phase: "general", pageStart, pageEnd, pageOrder: reverse ? "desc" : "asc",
+      savedThroughPage, savedPages, outputDirectory: files.runDir,
+      ...(coverage?.partialPage && { partialPage: coverage.partialPage, missingProductIds: coverage.missingProductIds }),
+      files: { result: files.resultJson },
+    };
+    await writeJsonAtomically(path.join(files.runDir, "general-checkpoint.json"), savedCheckpoint);
+    return savedCheckpoint;
+  };
+
   const onCycleArchive = async ({
       cycleNo,
       products = [],
@@ -314,8 +356,18 @@ async function runCollection(
       pageRange = null,
       completedPages,
       cumulativeCounts,
+      soldOutPageProducts,
+      resumedArchivedProducts,
     } = {}) => {
       throwIfAborted(signal);
+      if (resumedArchivedProducts) {
+        for (const product of resumedArchivedProducts) cycleArchivedProducts.set(product.id, product);
+        const savedCheckpoint = await saveGeneralCheckpoint({ pageRange, completedPages });
+        const resumedPageCount = completedPages.length;
+        onProgress({ stage: "sold-out-resume", pageRange, resumedPageCount, savedCheckpoint,
+          message: `품절 확인에서 저장을 마친 ${resumedPageCount}페이지를 불러왔습니다.` });
+        return;
+      }
       products = collectedData(products);
       inventoryItems = collectedData(inventoryItems);
       const cycleArchiveProducts = await createBackendProducts({
@@ -367,30 +419,18 @@ async function runCollection(
         ? await observeDetailProducts({ mall: config.mall, products })
         : { pendingProductIds: [], path: null };
 
-      for (const product of (config.saleStatusOnly ? saleStatusRows(archiveUpdate.currentProducts)
-        : config.inventoryOnly ? cycleArchiveProducts : archiveUpdate.currentProducts) || []) {
+      const archivedProducts = (config.saleStatusOnly ? saleStatusRows(archiveUpdate.currentProducts)
+        : config.inventoryOnly ? cycleArchiveProducts : archiveUpdate.currentProducts) || [];
+      for (const product of archivedProducts) {
         const productId = String(product?.id || product?.productId || "").trim();
         if (productId) cycleArchivedProducts.set(productId, product);
       }
-      await writeJsonAtomically(files.resultJson, Array.from(cycleArchivedProducts.values()));
-      for (const pageNo of completedPages ?? getCompletedCyclePages(products, pageRange)) generalSavedPages.add(pageNo);
-      const savedPages = Array.from(generalSavedPages).sort((a, b) => a - b);
-      const pageStart = Number(pageRange?.pageStart) || Number(config.pageStart) || 1;
-      const pageEnd = Number(pageRange?.pageEnd) || Number(config.pageEnd) || savedPages.at(-1) || pageStart;
-      const reverse = config.mall === "cheonyu" && config.collectionKind !== "changes" && config.pageOrder === "reverse";
-      let savedThroughPage = null;
-      for (let candidate = reverse ? pageEnd : pageStart;
-        reverse ? candidate >= pageStart : candidate <= pageEnd;
-        candidate += reverse ? -1 : 1) {
-        if (!generalSavedPages.has(candidate)) break;
-        savedThroughPage = candidate;
-      }
-      const savedCheckpoint = {
-        phase: "general", pageStart, pageEnd, pageOrder: reverse ? "desc" : "asc",
-        savedThroughPage, savedPages, outputDirectory: files.runDir,
-        files: { result: files.resultJson },
-      };
-      await writeJsonAtomically(path.join(files.runDir, "general-checkpoint.json"), savedCheckpoint);
+      const savedCheckpoint = await saveGeneralCheckpoint({
+        completedPages: completedPages ?? getCompletedCyclePages(products, pageRange),
+        pageRange, coverage, cycleNo,
+        soldOutPage: soldOutCheckpoint && soldOutPageProducts
+          ? { products: soldOutPageProducts, archivedProducts } : null,
+      });
 
       const result = {
         cycleNo,
@@ -427,12 +467,15 @@ async function runCollection(
     onProgress,
   });
   const listCheckpointWriter = createListCheckpointWriter({ config, files, onProgress });
+  const newProductTranslationRunId = config.collectionKind === "newProducts" && openAi?.apiKey ? runId : null;
   const adapterResult = await adapter.run(config, {
     browserType,
     workerConfigs,
     onWorkerLoginTimeout,
     popularSurplusSnapshot,
+    soldOutResume: soldOutCheckpoint?.resume,
     deferDetailSuccess: Boolean(openAi?.apiKey),
+    newProductTranslationRunId,
     onProgress,
     onCycleArchive,
     onListPage: config.inventoryOnly ? null : (pageResult) => listCheckpointWriter.savePage(collectedData(pageResult)),
@@ -491,7 +534,9 @@ async function runCollection(
 
   const isDetailCollection = config.collectionMode === "detail";
   const includeDetailOptionStock = config.collectionKind === "newProducts";
-  const shouldTranslate = isDetailCollection && (result.detailItems || []).length > 0 &&
+  const pendingTranslations = newProductTranslationRunId && config.newProductScope === "recentMonths"
+    ? await getPendingNewProductTranslations(result.products, result.detailItems) : [];
+  const shouldTranslate = isDetailCollection && (result.detailItems?.length > 0 || pendingTranslations.length > 0) &&
     (!config.collectionKind || Boolean(openAi?.apiKey));
   const translatedResultPath = shouldTranslate
     ? path.resolve(files.runDir, "result_translated.json")
@@ -501,9 +546,10 @@ async function runCollection(
     skippedOptions: [],
   };
 
+  let collectedProducts = [];
   // 번역 API 장애와 무관하게 이미 수집한 가격·이미지·스펙을 먼저 보존한다.
   if (isDetailCollection && (result.detailItems || []).length > 0) {
-    const collectedProducts = await createBackendProducts({
+    collectedProducts = await createBackendProducts({
       consumerPriceOnly: config.consumerPriceOnly,
       collectionMode: "detail", products: result.products || [],
       inventoryItems: result.inventoryItems || [], detailItems: result.detailItems,
@@ -517,14 +563,14 @@ async function runCollection(
   }
 
   if (shouldTranslate) {
-    const translationInput = createTranslationInput(
-      result,
-      config.collectionMode,
-    );
+    const translationInput = result.detailItems?.length ? createTranslationInput(result, config.collectionMode, collectedProducts)
+      : { inventoryItems: [] };
+    for (const { product } of pendingTranslations) translationInput.inventoryItems.push(product);
 
     onProgress({
       stage: "translating",
-      message: "상품명과 옵션명을 번역하고 있습니다.",
+      message: pendingTranslations.length ? `상품 정보를 번역하고 있습니다. 저장한 원문 ${pendingTranslations.length}건의 번역을 재개합니다.`
+        : "상품 정보를 번역하고 있습니다.",
       pageRange: result.summary.pageRange,
       detectedTotalProductCount: result.summary.detectedTotalProductCount,
       collectedProductCount: result.summary.collectedProductCount,
@@ -544,17 +590,27 @@ async function runCollection(
         collectionMode: config.collectionMode,
         sourceMall: config.mall,
         openAi,
+        expectedTranslationSources: new Map(pendingTranslations.map(({ product }) => [product.id, product])),
       },
     );
   }
 
   const translatedData = translationResult.translatedItems;
+  const translatedIds = new Set(translatedData.map(product => product.id));
+  const resumedTranslations = pendingTranslations.filter(({ product }) => translatedIds.has(product.id));
+  if (includeDetailOptionStock) {
+    rawPayload.summary.resumedTranslationCount = resumedTranslations.length;
+    rawPayload.summary.deferredTranslationCount = pendingTranslations.length - resumedTranslations.length;
+    if (rawPayload.summary.deferredTranslationCount) onProgress({ stage: "translating", level: "warn",
+      message: `원문이 변경된 상품 ${rawPayload.summary.deferredTranslationCount}건은 다음 번역 실행에서 다시 확인합니다.` });
+  }
 
   // ---1차 검수 완---
   // console.log("result.products", result.products);
   // console.log("result.detailItems", result.detailItems);
 
   /** 일반/상세 모두 동일한 백엔드 상품 타입으로 변환한다. */
+  // 번역기는 이미 아카이브에 저장했다. 이후에 갱신된 번역을 수집 결과로 덮어쓰지 않는다.
   const backendProducts = await createBackendProducts({
     saleStatusOnly: config.saleStatusOnly,
     inventoryOnly: config.inventoryOnly,
@@ -563,7 +619,6 @@ async function runCollection(
     products: result.products || [],
     inventoryItems: result.inventoryItems || [],
     detailItems: result.detailItems || [],
-    translatedItems: translatedData,
     lowStockThreshold: Number(config.lowStockThreshold) || 10,
   });
 
@@ -588,7 +643,9 @@ async function runCollection(
    * 현재 수집에서 비어 있는 필드는 기존 archive 값을 유지한다.
    */
   const completedFullCatalogScan = config.inventoryOnly ? null : getCompletedFullCatalogScan(config, result);
-  const archiveUpdate = await updateProductArchive(
+  // Sold-out status was committed when each page was saved. Reapplying it can
+  // overwrite a newer status observed by another collection.
+  const archiveUpdate = soldOutCheckpoint ? null : await updateProductArchive(
     backendProducts,
     {
       source: config.inventoryOnly ? stockArchiveSource : config.collectionMode,
@@ -599,17 +656,18 @@ async function runCollection(
         : null,
     },
   );
+  const archiveStats = archiveUpdate?.stats || {};
   Object.assign(rawPayload.summary, {
     fullCatalogScanCompleted: Boolean(completedFullCatalogScan),
-    hiddenProductCount: archiveUpdate.stats.hiddenProductCount || 0,
-    missingProductCount: archiveUpdate.stats.missingProductCount || 0,
+    hiddenProductCount: archiveStats.hiddenProductCount || 0,
+    missingProductCount: archiveStats.missingProductCount || 0,
   });
   if (completedFullCatalogScan) {
     onProgress({
       stage: "missing-products",
-      message: `전체 목록 확인을 마쳤습니다. 미발견 상품 ${archiveUpdate.stats.missingProductCount || 0}개를 HIDDEN으로 반영합니다.`,
-      hiddenProductCount: archiveUpdate.stats.hiddenProductCount || 0,
-      missingProductCount: archiveUpdate.stats.missingProductCount || 0,
+      message: `전체 목록 확인을 마쳤습니다. 미발견 상품 ${archiveStats.missingProductCount || 0}개를 HIDDEN으로 반영합니다.`,
+      hiddenProductCount: archiveStats.hiddenProductCount || 0,
+      missingProductCount: archiveStats.missingProductCount || 0,
     });
   } else if (!config.inventoryOnly && isFullCatalogRequested(config)) {
     onProgress({
@@ -617,8 +675,14 @@ async function runCollection(
       message: "전체 페이지와 상품 수가 일치하는지 확인하지 못해 미발견 상품의 판매 상태를 유지합니다.",
     });
   }
-  const detailMergedBackendProducts = archiveUpdate.currentProducts;
-  let mergedBackendProducts = config.saleStatusOnly ? saleStatusRows(archiveUpdate.currentProducts)
+  const detailMergedBackendProducts = archiveUpdate?.currentProducts || [];
+  if (resumedTranslations.length) {
+    // Translation has updated only the names; report the latest inventory and prices from the archive.
+    const recovered = await lookupArchiveProducts(resumedTranslations.map(({ product }) => ({ site: config.mall, id: product.id })));
+    detailMergedBackendProducts.push(...recovered.filter(Boolean));
+  }
+  let mergedBackendProducts = soldOutCheckpoint ? backendProducts.map(({ id }) => cycleArchivedProducts.get(id)).filter(Boolean)
+    : config.saleStatusOnly ? saleStatusRows(archiveUpdate.currentProducts)
     : config.inventoryOnly ? backendProducts : detailMergedBackendProducts;
 
   if (config.mall === "cheonyu" && isDetailCollection) {
@@ -635,37 +699,45 @@ async function runCollection(
 
     mergedBackendProducts = Array.from(resultProductMap.values());
   }
-  const detailStateUpdate =
-    config.mall === "cheonyu" && isDetailCollection
-      ? await recordDetailOutcomes({
-          mall: config.mall,
-          detailItems: result.detailItems || [],
-        })
-      : null;
-
   /** result.json은 현재 상품의 통합 archive 결과를 저장한다. */
   writeJson(files.resultJson, mergedBackendProducts);
   const optionReviewFile = result.summary.optionReviewItems?.length
     ? path.join(files.runDir, "option-review.json") : null;
   if (optionReviewFile) writeJson(optionReviewFile, result.summary.optionReviewItems);
+  const imageReviewFile = result.summary.imageReviewItems?.length
+    ? path.join(files.runDir, "image-review.json") : null;
+  if (imageReviewFile) writeJson(imageReviewFile, result.summary.imageReviewItems);
 
   const hasDetailResult =
     config.collectionMode === "detail" &&
     detailMergedBackendProducts.length > 0;
 
-  /** detailResult에는 이번 실행에서 상세 수집을 시도한 상품만 저장한다. */
+  /** 이번 실행에서 상세 수집하거나 보관 원문으로 번역을 마친 상품을 저장한다. */
   if (hasDetailResult) {
     writeJson(files.detailResultJson, detailMergedBackendProducts);
   }
+
+  const completedTranslations = new Map(resumedTranslations.map(({ product, requestId }) => [product.id, requestId]));
+  if (newProductTranslationRunId) {
+    for (const item of result.detailItems) completedTranslations.set(String(item.productId), newProductTranslationRunId);
+  }
+  const detailStateUpdate = config.mall === "cheonyu" && isDetailCollection
+    ? await recordDetailOutcomes({
+        mall: config.mall, completedTranslations,
+        detailItems: [...(result.detailItems || []), ...resumedTranslations.map(({ product }) => ({
+          productId: product.id, consumerPrice: product.originalPrice,
+        }))],
+      })
+    : null;
 
   console.log("[BACKEND PRODUCT] 변환 완료", {
     collectionMode: config.collectionMode,
     productCount: mergedBackendProducts.length,
     translatedProductCount: translatedData.length,
     skippedOptionCount: translationResult.skippedOptions.length,
-    archiveNewProductCount: archiveUpdate.stats.newProductCount,
-    archiveUpdatedProductCount: archiveUpdate.stats.updatedProductCount,
-    archiveChangedFieldCount: archiveUpdate.stats.changedFieldCount,
+    archiveNewProductCount: archiveStats.newProductCount || 0,
+    archiveUpdatedProductCount: archiveStats.updatedProductCount || 0,
+    archiveChangedFieldCount: archiveStats.changedFieldCount || 0,
     detailSucceededProductCount:
       detailStateUpdate?.succeededProductIds?.length || 0,
     detailFailedProductCount:
@@ -732,6 +804,7 @@ async function runCollection(
       translatedResult: translatedResultPath,
       detailResult: hasDetailResult ? files.detailResultJson : null,
       ...(optionReviewFile ? { optionReview: optionReviewFile } : {}),
+      ...(imageReviewFile ? { imageReview: imageReviewFile } : {}),
     },
   };
 }

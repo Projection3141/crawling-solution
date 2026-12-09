@@ -5,8 +5,9 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { chromium } = require('playwright');
+const { chromium } = require('rebrowser-playwright');
 const { createBrandCollector } = require('../electron/brand-collector');
+const { runCheonyuRequest } = require('../src/malls/cheonyu/request-limiter');
 const { load } = require('cheerio');
 
 const origin = 'https://www.cheonyu.com';
@@ -95,7 +96,7 @@ test('실제 브라우저: 브랜드 함수 → iframe 다운로드 → 파일 �
   held = false;
   for (denial of [
     { body: '<p>1일 10개까지만 다운로드 가능합니다.</p>' },
-    { status: 429, body: '' },
+    { status: 429, headers: { 'retry-after': '2' }, body: '' },
     { body: '<script>alert("로그인이 필요합니다.")</script>' },
   ]) {
     const rejected = await collector.collect({ ...account, brandIds: ['4', '3'] });
@@ -103,6 +104,10 @@ test('실제 브라우저: 브랜드 함수 → iframe 다운로드 → 파일 �
     assert.equal(Boolean(rejected.results[0].siteLimited), isLimit);
     assert.equal(Boolean(collector.snapshot().recent[0].siteLimited), isLimit);
     assert.equal(rejected.skipped[0].id, '3');
+    if (denial.status === 429) {
+      await assert.rejects(runCheonyuRequest(() => assert.fail('shared cooldown must delay another request'),
+        AbortSignal.timeout(100)), { name: 'AbortError' });
+    }
   }
   popupLimited = true;
   const before = collector.snapshot().used;

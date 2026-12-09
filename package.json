@@ -7,6 +7,9 @@
   "private": true,
   "scripts": {
     "start": "electron-forge start",
+    "api": "node src/archive-api/server.js",
+    "api:docs": "node src/archive-api/open-page.js docs",
+    "api:tokens": "node src/archive-api/open-page.js tokens",
     "translate": "node translate/translate.js",
     "package": "electron-forge package",
     "make": "electron-forge make",
@@ -29,10 +32,12 @@
   },
   "dependencies": {
     "cheerio": "^1.2.0",
+    "crawlee": "^3.18.2",
     "dotenv": "^17.4.2",
     "electron-squirrel-startup": "^1.0.1",
+    "nodemailer": "^10.6.1",
     "openai": "^7.4.0",
-    "playwright": "^1.60.0",
+    "rebrowser-playwright": "^1.64.102",
     "zod": "^4.4.3"
   },
   "devDependencies": {

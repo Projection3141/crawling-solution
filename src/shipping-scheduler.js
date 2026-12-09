@@ -2,18 +2,22 @@
 // 목적: KSE 운송장을 수집·전송하고 운송장만 1시간 간격으로 반복 실행한다.
 
 const path = require("node:path");
-const { chromium } = require("playwright");
+const fs = require("node:fs/promises");
+const { chromium } = require("rebrowser-playwright");
+const { bindAbortToBrowser } = require("./utils/browser");
 const {
   postResultJson,
 } = require("./utils/result-uploader");
-const { fillShippingLogin, getShippingProfileDirectory } = require("./utils/shipping-login");
+const { ensureShippingLogin, getShippingProfileDirectory } = require("./utils/shipping-login");
+const { ARCHIVE_TYPES, SHIPPING_ARCHIVE_PATH } = require("./utils/archive-types");
+const { ensureArchiveLayout } = require("./utils/archive-layout");
+const { writeJsonAtomically } = require("./utils/detail-checkpoint");
 
 const SOURCE_BASE_URL =
   "https://www.kseoms.com/cs_partner/xhr/getGridData";
 
 const INTERVAL_MS = 60 * 60 * 1000;
 const REQUEST_TIMEOUT_MS = 60_000;
-const LOGIN_TIMEOUT_MS = 5 * 60_000;
 const MAX_FETCH_ATTEMPTS = 3;
 
 /** 한국 시간 기준 오늘과 1년 전 날짜를 반환한다. */
@@ -224,97 +228,26 @@ async function fetchGridData(
   }
 }
 
-/** 추출한 운송정보 배열을 업로더에 POST한다. */
-async function uploadShippingRecords(
-  records,
-) {
-  const result = await postResultJson("운송장", records, {
-    legacyRaw: true, timeoutMs: REQUEST_TIMEOUT_MS,
-  });
-  return result.response;
+async function initializeShippingArchive() {
+  await ensureArchiveLayout();
+  try {
+    await fs.writeFile(SHIPPING_ARCHIVE_PATH, "[]\n", { flag: "wx" });
+  } catch (error) {
+    if (error.code !== "EEXIST") throw error;
+  }
 }
 
-/**
- * 세션이 없으면 표시된 브라우저에서 사용자의 로그인을 기다린다.
- *
- * 로그인 성공 시 메인으로 이동하므로,
- * 이후 sourceUrl을 다시 GET하는 것은 fetchGridData가 담당한다.
- */
-async function ensureLoggedIn(
-  page,
-  sourceUrl,
-  account = null,
-) {
-  await page.goto(sourceUrl, {
-    waitUntil:
-      "domcontentloaded",
-    timeout:
-      REQUEST_TIMEOUT_MS,
+/** 기존 KSE 추출 배열을 그대로 저장하고 같은 배열을 배송상태 아카이브로 전송한다. */
+async function uploadShippingRecords(records, enqueue, signal) {
+  signal?.throwIfAborted();
+  await ensureArchiveLayout();
+  await writeJsonAtomically(SHIPPING_ARCHIVE_PATH, records);
+  signal?.throwIfAborted();
+  if (enqueue) return enqueue(records);
+  const result = await postResultJson(ARCHIVE_TYPES.shipping, records, {
+    archiveRef: SHIPPING_ARCHIVE_PATH, timeoutMs: REQUEST_TIMEOUT_MS, signal,
   });
-
-  const loginFormVisible =
-    await page
-      .locator(
-        [
-          'input[name="user_id"]:visible',
-          'input[name="password"]:visible',
-          'input[type="password"]:visible',
-        ].join(", "),
-      )
-      .first()
-      .isVisible()
-      .catch(() => false);
-
-  if (
-    !page
-      .url()
-      .toLowerCase()
-      .includes("login") &&
-    !loginFormVisible
-  ) {
-    return;
-  }
-
-  const filled = await fillShippingLogin(page, account).catch(() => {
-    console.warn("[SHIPPING LOGIN] 자동 입력하지 못했습니다. 열린 브라우저에서 직접 로그인해 주세요.");
-    return false;
-  });
-  console.log(filled
-    ? "[SHIPPING LOGIN] 등록한 계정을 입력했습니다. 열린 브라우저에서 로그인 버튼을 눌러주세요."
-    : "[SHIPPING LOGIN] 열린 브라우저에서 KSE OMS 로그인을 완료해주세요.");
-
-  /**
-   * 로그인 완료 후 메인 페이지로 이동하고
-   * 로그인 입력창이 사라질 때까지 기다린다.
-   */
-  await page.waitForFunction(
-    () => {
-      const hasLoginForm = Array.from(document.querySelectorAll(
-        'input[name="user_id"], input[name="password"], input[type="password"]',
-      )).some((input) => input.getClientRects().length > 0 &&
-        getComputedStyle(input).visibility !== "hidden");
-
-      return !hasLoginForm;
-    },
-    null,
-    {
-      timeout: LOGIN_TIMEOUT_MS,
-    },
-  );
-
-  await page
-    .waitForLoadState(
-      "domcontentloaded",
-      {
-        timeout:
-          REQUEST_TIMEOUT_MS,
-      },
-    )
-    .catch(() => null);
-
-  console.log(
-    "[SHIPPING LOGIN] 로그인 완료",
-  );
+  return result.response;
 }
 
 /** 운송정보를 한 번 GET하고 POST한다. */
@@ -322,8 +255,11 @@ async function collectAndUploadOnce(
   profileDirectory,
   {
     account = null,
+    enqueue,
+    signal,
   } = {},
 ) {
+  signal?.throwIfAborted();
   const {
     startDate,
     endDate,
@@ -356,7 +292,9 @@ async function collectAndUploadOnce(
       },
     );
 
+  const unbindAbort = bindAbortToBrowser(signal, context);
   try {
+    signal?.throwIfAborted();
     const pages =
       context.pages();
 
@@ -367,7 +305,7 @@ async function collectAndUploadOnce(
     /**
      * 사용자 로그인이 필요한 경우 먼저 기다린다.
      */
-    await ensureLoggedIn(
+    await ensureShippingLogin(
       page,
       sourceUrl,
       account,
@@ -390,7 +328,7 @@ async function collectAndUploadOnce(
             `[WARN] [SHIPPING AUTH] 로그인 세션 재확인 ${fetchAttempt - 1}회 · ` +
               "재로그인을 진행합니다.",
           );
-          await ensureLoggedIn(
+          await ensureShippingLogin(
             page,
             sourceUrl,
             account,
@@ -423,6 +361,7 @@ async function collectAndUploadOnce(
           "응답에서 id와 mft_itemName을 가진 운송정보를 찾지 못했습니다.",
         );
       } catch (error) {
+        signal?.throwIfAborted();
         lastFetchError = error;
       }
 
@@ -443,15 +382,16 @@ async function collectAndUploadOnce(
         `${shippingRecords.length}건`,
     );
 
-    // 조회 결과를 별도 아카이브 저장 없이 기존 API로 전송한다.
     const uploadResult =
       await uploadShippingRecords(
         shippingRecords,
+        enqueue,
+        signal,
       );
 
     console.log(
       `[SHIPPING UPLOAD] ` +
-        `${shippingRecords.length}건 서버 전송 완료`,
+        `${shippingRecords.length}건 배송상태 아카이브 저장 완료`,
     );
 
     return {
@@ -461,6 +401,7 @@ async function collectAndUploadOnce(
         uploadResult,
     };
   } finally {
+    unbindAbort();
     await context.close();
   }
 }
@@ -473,6 +414,9 @@ function createShippingScheduler({
   profileDirectory,
   getAccount = () => null,
   collectShipping = collectAndUploadOnce,
+  enqueue,
+  sendOnce,
+  onEnabledChanged = () => {},
   onStateChanged = () => {},
 }) {
   const resolvedProfileDirectory =
@@ -535,15 +479,7 @@ function createShippingScheduler({
     });
   }
 
-  async function runOnce() {
-    if (
-      stopped ||
-      !enabled ||
-      running
-    ) {
-      return;
-    }
-
+  async function execute(deliver, signal) {
     running = true;
     lastError = "";
     clearTimer();
@@ -556,6 +492,8 @@ function createShippingScheduler({
     try {
       const result = await collectShipping(resolvedProfileDirectory, {
         account: await getAccount(),
+        enqueue: deliver,
+        signal,
       });
 
       emitState({
@@ -565,6 +503,7 @@ function createShippingScheduler({
         lastRecordCount:
           (lastRecordCount = result.count),
       });
+      return result;
     } catch (error) {
       lastError = error?.message || String(error);
       console.error(
@@ -575,6 +514,7 @@ function createShippingScheduler({
       emitState({
         lastError,
       });
+      throw error;
     } finally {
       running = false;
       emitState({
@@ -588,22 +528,37 @@ function createShippingScheduler({
     }
   }
 
-  function setEnabled(
-    nextEnabled,
-  ) {
-    enabled =
-      nextEnabled === true;
+  async function runOnce() {
+    if (stopped || !enabled || running) return;
+    await execute(enqueue).catch(() => {});
+  }
 
-    clearTimer();
-
-    emitState();
-
-    if (enabled) {
-      /**
-       * OFF에서 ON으로 바꾸면 즉시 한 번 실행한다.
-       */
-      void runOnce();
+  async function collectAndSend({ signal } = {}) {
+    if (stopped || !sendOnce) {
+      throw Object.assign(new Error("운송정보 전송기가 준비되지 않았습니다."), { code: "APP_SHIPPING_UNAVAILABLE" });
     }
+    if (running) {
+      throw Object.assign(new Error("운송정보 작업이 진행 중입니다."), { code: "APP_SHIPPING_BUSY" });
+    }
+    signal?.throwIfAborted();
+    return execute(async records => {
+      try {
+        return await sendOnce(records, { signal });
+      } catch (error) {
+        throw Object.assign(new Error(error?.message || String(error), { cause: error }), { code: "APP_SHIPPING_UPLOAD_FAILED" });
+      }
+    }, signal);
+  }
+
+  function setEnabled(nextEnabled) {
+    const next = nextEnabled === true;
+    if (enabled === next) return { enabled };
+    enabled = next;
+    clearTimer();
+    onEnabledChanged(enabled);
+    emitState();
+    if (enabled) void runOnce();
+    return { enabled };
   }
 
   function start() {
@@ -627,6 +582,7 @@ function createShippingScheduler({
     stop,
     setEnabled,
     runOnce,
+    collectAndSend,
     getState: () => ({
       enabled,
       running,
@@ -647,5 +603,6 @@ module.exports = {
   createShippingScheduler,
   extractShippingRecords,
   fetchGridData,
+  initializeShippingArchive,
   uploadShippingRecords,
 };

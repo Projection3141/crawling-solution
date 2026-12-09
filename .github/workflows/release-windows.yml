@@ -49,6 +49,9 @@ jobs:
       - name: Check JavaScript syntax
         run: npm run check
 
+      - name: Run regression tests
+        run: node --test --test-concurrency=3 tests/*.test.js
+
       # 6단계: Windows x64 Squirrel 설치 파일을 생성한다.
       - name: Build Windows installer
         run: npm run make -- --arch=x64

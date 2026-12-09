@@ -2,6 +2,7 @@
 
 const collectionUploadLogFs = require("node:fs/promises");
 const path = require("node:path");
+const { ARCHIVE_TYPES } = require("../src/utils/archive-types");
 
 function summarizeCollectionUploadLog(log, dateDirectory, fileName) {
     const type = log?.type || log?.request?.type || "수집정보";
@@ -9,7 +10,7 @@ function summarizeCollectionUploadLog(log, dateDirectory, fileName) {
         ? log.request
         : Array.isArray(log?.request?.data)
         ? log.request.data
-        : type === "아카이브" && log?.request?.data &&
+        : (type === ARCHIVE_TYPES.integrated || type === "아카이브") && log?.request?.data &&
             typeof log.request.data === "object"
         ? Object.values(log.request.data).filter(Array.isArray).flat()
         : [];

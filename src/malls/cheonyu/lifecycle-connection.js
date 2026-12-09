@@ -1,4 +1,4 @@
-const { createCollectionProxy, monitorCollectionSession } = require("../../utils/collection-proxy");
+const { createCollectionProxy, monitorCollectionSession, ensureDataImpulseTaskProxy, isDataImpulseTaskProxy } = require("../../utils/collection-proxy");
 const { requireProxy } = require("../../utils/required-proxy");
 const {
   classifyCollectionFailure,
@@ -8,7 +8,8 @@ const {
 } = require("../../utils/collection-failure");
 const { checkStickyTunnelBeforeRecovery } = require("../../utils/proxy-tunnel-probe");
 const { installLightweightNetworkPolicy } = require("../../utils/browser");
-const { installHttpBlockGuard, replacePage, sleepWithSignal } = require("../../utils/site-safety");
+const { isRetryableSiteError, replacePage, sleepWithSignal } = require("../../utils/site-safety");
+const { gotoCheonyuWithRetry, installCheonyuHttpBlockGuard } = require("./request-limiter");
 const { registerDiagnosticContext, recordDiagnostic } = require("../../utils/collection-diagnostics");
 const { throwIfAborted } = require("../../utils/common");
 const { loginCheonyu, parseLoginState } = require("./site");
@@ -24,13 +25,16 @@ function requireLifecycleLogin(html, message) {
 
 function createLifecycleConnection(browser, config, {
   signal, label, onProgress, probeTunnel, loggedIn = config.collectionKind !== "newProducts", onLoginTimeout,
-  monitorSticky = true, reconnectDelays = RECONNECT_DELAYS_MS,
+  monitorSticky = true, reconnectDelays = RECONNECT_DELAYS_MS, startAtHome = false,
 }) {
   requireProxy(config.proxy, "천유 수집");
   const blocked = new AbortController();
   const taskSignal = signal ? AbortSignal.any([signal, blocked.signal]) : blocked.signal;
   let active;
-  let proxy = config.proxy;
+  let proxy = ensureDataImpulseTaskProxy(config.proxy, config.proxyProvider);
+  const fixedProxy = isDataImpulseTaskProxy(proxy);
+  if (fixedProxy) config = { ...config, proxy, proxyProvider: "dataimpulse" };
+  const shouldMonitor = !fixedProxy && loggedIn && monitorSticky;
 
   async function close() {
     const connection = active;
@@ -52,7 +56,7 @@ function createLifecycleConnection(browser, config, {
       proxyProfileName: config.proxyProfileName,
       server: proxy?.server,
     });
-    connection.guard = installHttpBlockGuard(context, {
+    connection.guard = installCheonyuHttpBlockGuard(context, {
       hostname: new URL(config.baseUrl).hostname,
       label: "천유",
       statusCodes: [403, 407, 429],
@@ -69,24 +73,34 @@ function createLifecycleConnection(browser, config, {
         void dialog.dismiss().catch(() => {});
       });
     };
-    const page = await context.newPage();
+    connection.openTab = async () => {
+      throwIfAborted(connection.signal);
+      const page = await context.newPage();
+      await configurePage(page);
+      return page;
+    };
+    const page = await connection.openTab();
     connection.page = page;
-    await configurePage(page);
     connection.replaceTab = async () => {
       await connection.monitor?.check();
       connection.page = await replacePage(connection.page, { signal: connection.signal, setupPage: configurePage });
       return connection.page;
     };
     await context.addCookies([{ name: "is_korean_mode", value: "Y", url: config.baseUrl }]);
-    if (!loggedIn) return;
-
-    if (monitorSticky) {
+    if (shouldMonitor) {
       connection.monitor = await monitorCollectionSession(context, error => {
         interrupted.abort(error);
         void context.close().catch(() => {});
-      }, config.proxyProvider);
+      }, config.proxyProvider, { allowIpChanges: true });
     }
+    if (!loggedIn) return;
     onProgress({ stage: "login", message: `${label} · 로그인하고 있습니다.` });
+    if (startAtHome) {
+      await gotoCheonyuWithRetry(page, new URL("/", config.baseUrl).toString(), {
+        signal: connection.signal, label: "천유 메인", timeoutMs: config.navigationTimeoutMs, maxAttempts: 1,
+        waitUntil: "domcontentloaded",
+      });
+    }
     const login = await loginCheonyu(page, config, connection.signal, { verificationTarget: "home" });
     connection.home = login.html;
   }
@@ -94,7 +108,7 @@ function createLifecycleConnection(browser, config, {
   async function renew() {
     await close();
     throwIfAborted(taskSignal);
-    proxy = createCollectionProxy(proxy, true, config.proxyProvider);
+    if (config.proxyProvider === "decodo") proxy = createCollectionProxy(proxy, true, config.proxyProvider);
   }
 
   // A caller persists the result only after this returns. A cart-reading
@@ -124,19 +138,24 @@ function createLifecycleConnection(browser, config, {
       } catch (error) {
         if (blocked.signal.aborted) throw blocked.signal.reason;
         throwIfAborted(taskSignal);
-        if (error?.code === "SITE_LOGIN_TIMEOUT" && onLoginTimeout) {
+        const interrupted = active?.interrupted.signal.reason;
+        if (isTerminalStickyConnectionError(interrupted)) throw interrupted;
+        if (error?.code === "SITE_LOGIN_TIMEOUT" && onLoginTimeout &&
+            classifyCollectionFailure(error).kind === "site-login-timeout") {
           await close();
           config = await onLoginTimeout(error);
           throwIfAborted(taskSignal);
-          proxy = config.proxy;
+          if (!fixedProxy) proxy = config.proxy;
+          else config = { ...config, proxy };
           continue;
         }
-        const interrupted = active?.interrupted.signal.reason;
-        const terminal = [error, interrupted].find(isTerminalStickyConnectionError);
-        if (terminal) throw terminal;
+        const loginExpired = active?.home != null && error?.code === "CHEONYU_LOGIN_REQUIRED";
+        if (!loginExpired && isTerminalStickyConnectionError(error)) throw error;
         const tunnel = classifyCollectionFailure(error).kind === "proxy-connection";
         const failure = tunnel ? error : interrupted || error;
-        if (!loggedIn || !isRecoverableStickySessionError(failure) || retries >= reconnectDelays.length) {
+        const recoverable = loginExpired || isRecoverableStickySessionError(failure) ||
+          isRetryableSiteError(failure, { signal: taskSignal, retryUnknownErrors: false });
+        if (!recoverable || retries >= reconnectDelays.length) {
           throw failure;
         }
         let tunnelObservation;
@@ -152,8 +171,10 @@ function createLifecycleConnection(browser, config, {
           tunnel: tunnelObservation,
         });
         await renew();
+        const connectionAction = config.proxyProvider === "decodo"
+          ? "새 스티키 세션으로 다시 로그인해" : "같은 프록시 포트로 다시 연결해";
         onProgress({ stage: "proxy-session", currentPage: pageNo,
-          message: `${label} · 새 스티키 세션으로 다시 로그인하고 ${pageNo}페이지부터 이어갑니다 (${retries + 1}/${reconnectDelays.length}).` });
+          message: `${label} · ${connectionAction} ${pageNo}페이지부터 이어갑니다 (${retries + 1}/${reconnectDelays.length}).` });
         await sleepWithSignal(reconnectDelays[retries], taskSignal);
       }
     }

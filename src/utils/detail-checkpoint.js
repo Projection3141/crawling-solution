@@ -3,11 +3,11 @@ const fs = require("node:fs/promises");
 const path = require("node:path");
 const { randomUUID } = require("node:crypto");
 
-async function writeJsonAtomically(filePath, value) {
+async function writeJsonAtomically(filePath, value, indent = 2) {
   await fs.mkdir(path.dirname(filePath), { recursive: true });
   const temporary = `${filePath}.${process.pid}.${randomUUID()}.tmp`;
   try {
-    await fs.writeFile(temporary, `${JSON.stringify(value, null, 2)}\n`, "utf8");
+    await fs.writeFile(temporary, `${JSON.stringify(value, null, indent)}\n`, "utf8");
     await fs.rename(temporary, filePath);
   } finally {
     await fs.rm(temporary, { force: true }).catch(() => {});
@@ -36,7 +36,7 @@ function createDetailCheckpointWriter({
   let detailProducts = new Map();
   let queue = Promise.resolve();
 
-  async function savePage({ pageNo, pageRange, products = [], inventoryItems = [], detailItems = [] }) {
+  async function savePage({ pageNo, pageRange, products = [], inventoryItems = [], detailItems = [], imageReviewItems = [] }) {
     if (!Number.isInteger(pageNo) || pageNo < 1) {
       throw new Error("상세 중간 저장 페이지 번호가 올바르지 않습니다.");
     }
@@ -44,19 +44,22 @@ function createDetailCheckpointWriter({
     // Keep the original page data even if later archive or conversion work fails.
     await writeJson(path.join(files.runDir, "detail-pages", `page-${String(pageNo).padStart(6, "0")}.json`), {
       mall: config.mall, pageNo, pageRange, savedAt, products, inventoryItems, detailItems,
+      ...(imageReviewItems.length && { imageReviewItems }),
     });
     const normalized = await createBackendProducts({
       consumerPriceOnly: config.consumerPriceOnly,
       collectionMode: "detail", products, inventoryItems, detailItems,
       lowStockThreshold: Number(config.lowStockThreshold) || 10,
     });
-    const archive = await updateProductArchive(normalized, {
-      source: "detail",
-      includeDetailOptionStock: config.collectionKind === "newProducts",
-      conversion: normalized.length ? await getConversionSnapshot() : null,
-    });
     const nextProducts = new Map(detailProducts);
-    for (const product of archive.currentProducts || []) nextProducts.set(String(product.id), product);
+    if (normalized.length) {
+      const archive = await updateProductArchive(normalized, {
+        source: "detail",
+        includeDetailOptionStock: config.collectionKind === "newProducts",
+        conversion: await getConversionSnapshot(),
+      });
+      for (const product of archive.currentProducts || []) nextProducts.set(String(product.id), product);
+    }
     const combined = new Map(getGeneralProducts().map((product) => [String(product.id), product]));
     for (const [id, product] of nextProducts) combined.set(id, product);
     await writeJson(files.detailResultJson, Array.from(nextProducts.values()));

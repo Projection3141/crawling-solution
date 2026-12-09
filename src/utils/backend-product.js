@@ -183,6 +183,7 @@ function getProductImages(detailItem, productItem) {
     detailImages,
     imageUrls,
     thumbnailUrl: thumbnails.find(isThumbnailImageUrl) || thumbnails[0] || mainImages[0] || imageUrls[0] || "",
+    thumbnailCandidates: uniqueText([thumbnails.filter(isThumbnailImageUrl), thumbnails, mainImages, imageUrls]),
   };
 }
 
@@ -741,6 +742,7 @@ if (!isDetail) {
       detailItem,
       productItem,
     );
+    const verifiedImages = isDetail ? detailItem.imageVerification?.fields : undefined;
     const nameKo = normalizeText(
       translationItem?.nameKo ||
         detailItem?.normalizedName ||
@@ -776,6 +778,7 @@ if (!isDetail) {
       nameKo,
       nameJa,
       nameEn,
+      descriptionKo: typeof detailItem.descriptionKo === "string" ? detailItem.descriptionKo.trim() : "",
       category: isDetail ? getDetailCategory(detailItem) : normalizeProductCategory(),
       categoryId: isDetail
         ? normalizeCategoryId(detailItem.categoryId)
@@ -808,9 +811,10 @@ if (!isDetail) {
       stockQuantity : stockQuantity,
       lowStockThreshold,
       stockStatus,
-      imageUrls: images.imageUrls,
-      descriptionImageUrls: images.detailImages,
-      thumbnailUrl: images.thumbnailUrl,
+      imageUrls: verifiedImages ? verifiedImages.imageUrls ?? [] : images.imageUrls,
+      descriptionImageUrls: verifiedImages ? verifiedImages.descriptionImageUrls ?? [] : images.detailImages,
+      thumbnailUrl: verifiedImages ? verifiedImages.thumbnailUrl ?? "" : images.thumbnailUrl,
+      ...(verifiedImages && { verifiedImageFields: Object.keys(verifiedImages) }),
       options,
       specs: createSpecs(detailItem),
     });
@@ -819,4 +823,5 @@ if (!isDetail) {
 
 module.exports = {
   createBackendProducts,
+  getProductImages,
 };

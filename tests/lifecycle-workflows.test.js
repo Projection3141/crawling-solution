@@ -4,9 +4,13 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
-const { chromium } = require("playwright");
+const { chromium } = require("rebrowser-playwright");
+const { imageResponse } = require("./image-response");
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "cheonyu-workflows-"));
 process.env.PRODUCT_ARCHIVE_DIRECTORY = path.join(root, "archive");
+const { ARCHIVE_PATH } = require("../src/utils/archive-layout");
+fs.mkdirSync(path.dirname(ARCHIVE_PATH), { recursive: true });
+fs.writeFileSync(ARCHIVE_PATH, JSON.stringify({ cheonyu: [], ccdome: [] }));
 after(() => fs.rmSync(root, { recursive: true, force: true }));
 mock.method(require("../translate/convert"), "createConversionSnapshot", async () => null);
 const { resolveRunConfig } = require("../src/config");
@@ -39,7 +43,8 @@ function detail(id) {
     <div class="pdt_code"><div class="pdt_code_last"><strong>12,000</strong></div></div>
     <div id="tab_01"><img src="https://image1.cheonyu.com/image/product/detail.jpg"></div></div>`;
 }
-function browserFixture(handler, { beforeGoto, getProbeIp = () => "192.0.2.1", skipPopupCooldown = false } = {}) {
+function browserFixture(handler, { beforeGoto, getProbeIp = () => "192.0.2.1", skipPopupCooldown = false,
+  images = () => imageResponse() } = {}) {
   const requests = [], contexts = [], pages = [], stockSelections = [], popupCooldowns = [];
   let popupSubmissions = 0;
   return { requests, contexts, pages, stockSelections, popupCooldowns, get popupSubmissions() { return popupSubmissions; },
@@ -50,6 +55,7 @@ function browserFixture(handler, { beforeGoto, getProbeIp = () => "192.0.2.1", s
         const contextNo = contexts.length;
         const context = await browser.newContext({ ...options, proxy: undefined });
         context.request.get = async url => {
+          if (new URL(url).hostname === "image1.cheonyu.com") return images(new URL(url));
           assert.equal(url, "https://ip.decodo.com/json");
           return { ok: () => true, json: async () => ({ proxy: { ip: getProbeIp(contextNo) } }), dispose: async () => {} };
         };
@@ -209,6 +215,171 @@ test("failed new details remain absent from the archive and are retried while su
   const result = await runCollection(config("newProducts"), { runId: "detail-retry", browserType: fixture.browserType });
   assert.deepEqual(result.payload.products.map(product => product.id), ["76002"]);
   assert.deepEqual(fixture.requests.filter(url => url.pathname === "/product/view.html").map(url => url.searchParams.get("qIDX")), ["76002"]);
+});
+
+test("new products verify image files in source order, keep the first duplicate, and retry an unverified product", async () => {
+  const added = "76141", pending = "76142";
+  const host = "https://image1.cheonyu.com";
+  let unavailable = true;
+  const checks = [];
+  const fixture = browserFixture(url => {
+    if (url.pathname === "/") return home;
+    if (url.pathname === "/product/news.html") return newsPage([added, pending], url.searchParams.get("searchDate"), 1);
+    if (url.pathname === "/product/view.html") {
+      const id = url.searchParams.get("qIDX");
+      const sources = id === added
+        ? `<img src="${host}/a.png" srcset="${host}/alternate.png 2x">
+           <img src="${host}/missing.png"><img src="${host}/a-copy.png">
+           <img src="${host}/missing.png" data-original="end.svg">`
+        : `<img src="${host}/pending.png">`;
+      return `<base href="${host}/">${detail(id).replace(/<img src="[^"]+">/, sources)}`;
+    }
+    throw new Error("Unexpected request " + url.pathname);
+  }, {
+    images: url => {
+      checks.push(url.pathname);
+      if (url.pathname === "/missing.png") return imageResponse({ status: 404 });
+      if (url.pathname === "/pending.png" && unavailable) return imageResponse({ status: 403 });
+      if (url.pathname === "/end.svg") return imageResponse({ contentType: "image/svg+xml",
+        body: '<svg xmlns="http://www.w3.org/2000/svg" width="2" height="2"><rect width="2" height="2"/></svg>' });
+      return imageResponse();
+    },
+  });
+  const first = await runCollection(config("newProducts"), { runId: "new-image-verification", browserType: fixture.browserType });
+  assert.deepEqual(first.payload.products.map(p => p.id), [added]);
+  assert.deepEqual(first.payload.products[0].descriptionImageUrls, [host + "/a.png", host + "/end.svg"]);
+  assert.equal(first.payload.summary.imagePendingCount, 1);
+  assert.equal(checks.filter(name => name === "/missing.png").length, 2);
+  assert.equal(checks.includes("/alternate.png"), false);
+  const review = JSON.parse(fs.readFileSync(first.files.imageReview, "utf8"));
+  assert.deepEqual(review[0].issues.map(({ position, status }) => [position, status]),
+    [[2, "missing"], [3, "duplicate"], [4, "missing"]]);
+  assert.deepEqual(review[1].pendingFields, ["descriptionImageUrls"]);
+  assert.equal((await readProductArchive()).products[`cheonyu:${pending}`], undefined);
+
+  unavailable = false;
+  const retried = await runCollection(config("newProducts"), { runId: "retry-new-image", browserType: fixture.browserType });
+  assert.deepEqual(retried.payload.products.map(p => p.id), [pending]);
+  assert.deepEqual(retried.payload.products[0].descriptionImageUrls, [host + "/pending.png"]);
+});
+
+test("monthly new products resume interrupted translation from stored names and options without fetching detail again", async t => {
+  const { Responses } = require("openai/resources/responses/responses");
+  const { readDetailCollectionState } = require("../src/utils/detail-collection-state");
+  let failTranslation = true;
+  const requests = [];
+  t.mock.method(Responses.prototype, "parse", async input => {
+    const { items } = JSON.parse(input.input[1].content);
+    requests.push(items);
+    if (failTranslation) throw new Error("fixture translation failure");
+    return { output_parsed: { items: items.map(item => ({ key: item.key, nameJa: "日本語", nameEn: "English",
+      options: item.options.map(option => ({ id: option.id, ja: "赤", en: "" })) })) } };
+  });
+  const fixture = browserFixture(url => {
+    if (url.pathname === "/") return home;
+    if (url.pathname === "/product/news.html") return newsPage([76003], url.searchParams.get("searchDate"), 1);
+    if (url.pathname === "/product/view.html") return detail("76003");
+    throw new Error("Unexpected request " + url.pathname);
+  });
+  const run = (runId, translate) => runCollection(config("newProducts"), {
+    runId, browserType: fixture.browserType, ...(translate && { openAi: { apiKey: "fixture" } }),
+  });
+  await assert.rejects(run("translation-fails", true), /fixture translation failure/);
+  const status = async () => (await readDetailCollectionState()).products["cheonyu:76003"].detailStatus;
+  assert.equal(await status(), "pending");
+  // A stock update between runs must survive translation recovery.
+  await updateProductArchive([{ id: "76003", sourceMall: "cheonyu", type: "OPTION", inventoryObserved: true, options: [
+    { id: "11", nameKo: "빨강", stockQuantity: 7, barcode: "8800000000002" },
+  ] }], { source: "detail", includeDetailOptionStock: true });
+  const { lookupArchiveProducts } = require("../src/utils/product-archive");
+  const [before] = await lookupArchiveProducts([{ site: "cheonyu", id: "76003" }]);
+  assert.equal(before.options[0].stockQuantity, 7);
+  fixture.requests.length = 0;
+  const originalOnly = await run("translation-skip", false);
+  assert.equal(originalOnly.payload.products.length, 0);
+  assert.equal(await status(), "pending");
+  failTranslation = false;
+  const result = await run("translation-resume", true);
+  assert.deepEqual(result.payload.products.map(p => p.id), ["76003"]);
+  assert.equal(result.payload.summary.resumedTranslationCount, 1);
+  assert.equal(result.payload.summary.detailTargetCount, 0);
+  assert.equal(result.payload.products[0].nameJa, "日本語");
+  const [after] = await lookupArchiveProducts([{ site: "cheonyu", id: "76003" }]);
+  assert.equal(after.originalPrice, before.originalPrice);
+  assert.equal(after.options[0].barcode, before.options[0].barcode);
+  assert.equal(after.options[0].stockQuantity, before.options[0].stockQuantity);
+  assert.equal(after.options[0].nameJa, "赤");
+  assert.equal(await status(), "success");
+  assert.deepEqual((await run("translation-complete", true)).payload.products, []);
+  assert.equal(requests.length, 2);
+  assert.deepEqual(requests[1][0].options.map(option => option.id), ["11"]);
+  assert.ok(!fixture.requests.some(url => /view\.html|cart|login/.test(url.pathname)));
+});
+
+test("resumed translations keep changed Korean names and option labels pending while accepting a stock or price update", async t => {
+  const { Responses } = require("openai/resources/responses/responses");
+  const { lookupArchiveProducts } = require("../src/utils/product-archive");
+  const { readDetailCollectionState, recordDetailAttempts } = require("../src/utils/detail-collection-state");
+  const ids = ["76006", "76007", "76008"];
+  const products = ids.map(id => ({ id, sourceMall: "cheonyu", nameKo: "기존 상품", originalPrice: 12000, inventoryObserved: true,
+    options: [{ id: "11", nameKo: "빨강", stockQuantity: 2 }] }));
+  const saveDetails = rows => updateProductArchive(rows, { source: "detail", includeDetailOptionStock: true });
+  await saveDetails(products);
+  await recordDetailAttempts({ mall: "cheonyu", products, newProductTranslationRunId: "previous-run" });
+  const fixture = browserFixture(url => {
+    if (url.pathname === "/") return home;
+    if (url.pathname === "/product/news.html") return newsPage(ids, url.searchParams.get("searchDate"), 1);
+    throw new Error("Unexpected request " + url.pathname);
+  });
+  t.mock.method(Responses.prototype, "parse", async input => {
+    const { items } = JSON.parse(input.input[1].content);
+    await saveDetails([
+      { ...products[0], nameKo: "수정 상품" },
+      { ...products[1], options: [{ id: "11", nameKo: "파랑", stockQuantity: 2 }] },
+      { ...products[2], originalPrice: 13000, options: [{ id: "11", nameKo: "빨강", stockQuantity: 9 }] },
+    ]);
+    return { output_parsed: { items: items.map(item => ({ key: item.key, nameJa: "日本語", nameEn: "English",
+      options: item.options.map(option => ({ id: option.id, ja: "赤", en: "" })) })) } };
+  });
+  const result = await runCollection(config("newProducts"), { runId: "translation-race", browserType: fixture.browserType,
+    openAi: { apiKey: "fixture" } });
+  const [renamed, optionChanged, restocked] = await lookupArchiveProducts(ids.map(id => ({ site: "cheonyu", id })));
+  assert.equal(renamed.nameKo, "수정 상품");
+  assert.equal(renamed.nameJa, "");
+  assert.equal(optionChanged.options[0].nameKo, "파랑");
+  assert.equal(optionChanged.options[0].nameJa, "");
+  assert.equal(restocked.nameJa, "日本語");
+  assert.equal(restocked.originalPrice, 13000);
+  assert.equal(restocked.options[0].stockQuantity, 9);
+  assert.equal(result.payload.summary.resumedTranslationCount, 1);
+  assert.equal(result.payload.summary.deferredTranslationCount, 2);
+  assert.deepEqual(result.payload.products.map(p => p.id), ["76008"]);
+  assert.deepEqual(JSON.parse(fs.readFileSync(result.files.translatedResult)).map(p => p.id), ["76008"]);
+  const state = (await readDetailCollectionState()).products;
+  assert.deepEqual(ids.map(id => state["cheonyu:" + id].detailStatus), ["pending", "pending", "success"]);
+});
+
+test("legacy pending detail needs saved source, and completing an older translation keeps a newer request pending", async () => {
+  const { DETAIL_STATE_PATH, getPendingNewProductTranslations, readDetailCollectionState,
+    recordDetailAttempts, recordDetailOutcomes } = require("../src/utils/detail-collection-state");
+  const ids = ["76004", "76005"];
+  const listing = ids.map(productId => ({ productId }));
+  await updateProductArchive(ids.map(id => ({ id, sourceMall: "cheonyu", nameKo: id, originalPrice: 12000,
+    ...(id === "76004" && { descriptionImageUrls: ["https://image1.cheonyu.com/detail.jpg"] }) })), { source: "detail" });
+  const legacy = await readDetailCollectionState();
+  for (const productId of ids) {
+    legacy.products["cheonyu:" + productId] = { mall: "cheonyu", productId, detailStatus: "pending",
+      lastDetailAttemptAt: "2026-11-01T12:00:00Z" };
+  }
+  fs.mkdirSync(path.dirname(DETAIL_STATE_PATH), { recursive: true });
+  fs.writeFileSync(DETAIL_STATE_PATH, JSON.stringify(legacy));
+  const legacyCandidates = await getPendingNewProductTranslations(listing, []);
+  assert.deepEqual(legacyCandidates.map(({ product }) => product.id), ["76004"]);
+  const target = [listing[0]];
+  await recordDetailAttempts({ mall: "cheonyu", products: target, newProductTranslationRunId: "newer-run" });
+  await recordDetailOutcomes({ mall: "cheonyu", detailItems: [{ ...target[0], consumerPrice: 12000 }],
+    completedTranslations: new Map([["76004", null]]) });
+  assert.equal((await getPendingNewProductTranslations(listing, []))[0].requestId, "newer-run");
 });
 
 test("empty months complete, repeated pages and HTTP blocks fail, and cancellation closes the browser", async () => {
@@ -455,7 +626,7 @@ test("popular inventory preserves completed pages and stops when the site blocks
   for (const status of [403, 429]) {
     const fixture = memberFixture(popularCatalog, url => url.searchParams.get("page") === "1"
       ? popularPage([{ id: 74391, sold: true }], 3)
-      : { status, body: "blocked" });
+      : { status, headers: { "retry-after": "0" }, body: "blocked" });
     const runId = `popular-blocked-${status}`;
     await assert.rejects(runCollection(config("inventory", { inventoryBest: "popular", inventoryProductLimit: 3 }),
       { runId, browserType: fixture.browserType }), new RegExp(String(status)));
@@ -550,6 +721,8 @@ test("popular inventory saves verified stock without checkpointing a page with m
   const checkpoint = JSON.parse(fs.readFileSync(path.join(output, "general-checkpoint.json")));
   assert.equal(checkpoint.savedThroughPage, 1);
   assert.deepEqual(checkpoint.savedPages, [1]);
+  assert.equal(checkpoint.partialPage, 2);
+  assert.deepEqual(checkpoint.missingProductIds, ["74492"]);
   const partial = JSON.parse(fs.readFileSync(path.join(output, "result.json")));
   assert.deepEqual(partial.map(product => product.id), ["74494", "74493"]);
   assert.equal(partial[0].saleStatus, "SOLD_OUT");
@@ -668,7 +841,7 @@ test("best inventory resumes the unfinished page after a verified tunnel fault a
   }
 });
 
-test("a logged-out list triggers an IP check and resumes only when the proxy session changed", async () => {
+test("a previously authenticated list reconnects on login expiration with or without an IP change", async () => {
   const best = BEST_COLLECTIONS.attention;
   for (const ipChanges of [true, false]) {
     let loggedOutList = false;
@@ -692,15 +865,9 @@ test("a logged-out list triggers an IP check and resumes only when the proxy ses
     const run = runCheonyuLifecycle(config("inventory"), {
       browserType: site.browserType, onCycleArchive: event => saved.push(event.cycleNo),
     });
-    if (ipChanges) {
-      assert.equal((await run).summary.collectedProductCount, 2);
-      assert.deepEqual(saved, [1, 2]);
-      assert.equal(site.contexts.length, 2);
-    } else {
-      await assert.rejects(run, { code: "CHEONYU_LOGIN_REQUIRED" });
-      assert.deepEqual(saved, [1]);
-      assert.equal(site.contexts.length, 1);
-    }
+    assert.equal((await run).summary.collectedProductCount, 2);
+    assert.deepEqual(saved, [1, 2]);
+    assert.equal(site.contexts.length, 2);
   }
 });
 
@@ -728,6 +895,8 @@ test("all three best lists log in, read complete popup stock and never submit or
 });
 
 test("incomplete popup stock is not marked sold out and does not fall back to submitting a cart", async () => {
+  await updateProductArchive([{ id: "73001", sourceMall: "cheonyu", stockQuantity: 7, saleStatus: "ON_SALE",
+    inventoryObserved: true }], { source: "inventory" });
   const fixture = memberFixture(BEST_COLLECTIONS.attention, bestPage(true));
   await assert.rejects(runCollection({ ...config("inventory"), inventoryPopupWaitMs: 500 },
     { runId: "incomplete-stock", browserType: fixture.browserType }), /재고를 확인하지 못했습니다/);
@@ -735,6 +904,11 @@ test("incomplete popup stock is not marked sold out and does not fall back to su
   assert.ok(!fixture.requests.some(url => /order|cart|product\/list/.test(url.pathname)));
   const partial = JSON.parse(fs.readFileSync(path.join(root, "cheonyu", "incomplete-stock", "result.json")));
   assert.deepEqual(partial.map(product => product.id).sort(), ["73002", "73003"]);
+  const checkpoint = JSON.parse(fs.readFileSync(path.join(root, "cheonyu", "incomplete-stock", "general-checkpoint.json")));
+  assert.equal(checkpoint.savedThroughPage, null);
+  assert.deepEqual(checkpoint.savedPages, []);
+  assert.equal(checkpoint.partialPage, 1);
+  assert.deepEqual(checkpoint.missingProductIds, ["73001"]);
   const saved = Object.values((await readProductArchive()).products).find(item => item.id === "73001");
   assert.equal(saved.stockQuantity, 7);
   assert.equal(saved.saleStatus, "ON_SALE");

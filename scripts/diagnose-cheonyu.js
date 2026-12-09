@@ -2,7 +2,7 @@
 process.env.PLAYWRIGHT_BROWSERS_PATH ||= "0";
 const fs = require("node:fs/promises");
 const path = require("node:path");
-const { chromium } = require("playwright");
+const { chromium } = require("rebrowser-playwright");
 const { getLightweightLaunchArgs, installLightweightNetworkPolicy } = require("../src/utils/browser");
 const { requireProxy } = require("../src/utils/required-proxy");
 const { createSanitizer } = require("../src/utils/collection-diagnostics");

@@ -4,6 +4,7 @@
 const cheerio = require("cheerio");
 const { sleep, toNumber } = require("../../utils/common");
 const { createHttpStatusError } = require("../../utils/site-safety");
+const { runCheonyuRequest } = require("./request-limiter");
 const { isExplicitNoOptionName } = require("./option-classification");
 const {
   inferBrand,
@@ -39,12 +40,12 @@ const CHEONYU_CART = {
 const STOCK_ADJUSTMENT_TABLE = "#popContent .cart_err_pop table.poptb";
 
 /** 천유 장바구니의 렌더링 완료 HTML을 읽는다. */
-async function readCartHtml(page, config, { observeStock = false } = {}) {
+async function readCartHtml(page, config, { observeStock = false, signal } = {}) {
   const url = new URL(CHEONYU_CART.urls.cart, config.baseUrl).toString();
-  const response = await page.goto(url, {
+  const response = await runCheonyuRequest(() => page.goto(url, {
     waitUntil: "domcontentloaded",
     timeout: config.navigationTimeoutMs,
-  });
+  }), signal);
 
   if (response && !response.ok()) {
     throw createHttpStatusError(response, "천유 장바구니 이동", url);
@@ -234,7 +235,7 @@ function parseCartHtml(
 }
 
 /** cart row 식별자를 100개씩 나눠 천유 삭제 API로 전송한다. */
-async function clearCartByCartIds(context, cartIds, config) {
+async function clearCartByCartIds(context, cartIds, config, { signal } = {}) {
   const uniqueIds = Array.from(new Set(cartIds.filter(Boolean)));
 
   if (!uniqueIds.length) {
@@ -246,7 +247,7 @@ async function clearCartByCartIds(context, cartIds, config) {
 
   for (let index = 0; index < uniqueIds.length; index += 100) {
     const chunk = uniqueIds.slice(index, index + 100);
-    const response = await context.request.post(
+    const response = await runCheonyuRequest(() => context.request.post(
       new URL(CHEONYU_CART.urls.cartApi, config.baseUrl).toString(),
       {
         headers: {
@@ -260,7 +261,7 @@ async function clearCartByCartIds(context, cartIds, config) {
         },
         timeout: config.navigationTimeoutMs,
       },
-    );
+    ), signal);
 
     if (!response.ok()) {
       throw createHttpStatusError(
@@ -289,11 +290,12 @@ async function clearCartAll(
   config,
   {
     cachedCartHtml = null,
+    signal,
   } = {},
 ) {
   const cartHtml = typeof cachedCartHtml === "string"
     ? cachedCartHtml
-    : await readCartHtml(page, config);
+    : await readCartHtml(page, config, { signal });
 
   const items = parseCartHtml(cartHtml, config, {
     requireTable: true,
@@ -303,7 +305,7 @@ async function clearCartAll(
     .filter(Boolean);
 
   console.log(`[CLEAR] 기존 장바구니 row: ${cartIds.length}`);
-  return clearCartByCartIds(context, cartIds, config);
+  return clearCartByCartIds(context, cartIds, config, { signal });
 }
 
 /** Remove only products journaled before this collector submitted them. */
@@ -317,13 +319,13 @@ async function reconcileCollectionCart(page, context, config, productIds, { sign
     "장바구니의 수집 항목 정리를 확인하지 못했습니다. 확인되지 않은 항목은 삭제하지 않고 작업을 중단합니다.",
   ), { code: "CART_CLEANUP_INCOMPLETE", retryable: false });
   await assertActive();
-  const items = parseCartHtml(await readCartHtml(page, config), config, { requireTable: true });
+  const items = parseCartHtml(await readCartHtml(page, config, { signal }), config, { requireTable: true });
   if (!items.length) return;
   if (items.some(item => !owned.has(String(item.productId)) || !(item.cartCheckId || item.inPIDX))) throw fail();
   await assertActive();
-  await clearCartByCartIds(context, items.map(item => item.cartCheckId || item.inPIDX), config);
+  await clearCartByCartIds(context, items.map(item => item.cartCheckId || item.inPIDX), config, { signal });
   await assertActive();
-  if (parseCartHtml(await readCartHtml(page, config), config, { requireTable: true }).length) throw fail();
+  if (parseCartHtml(await readCartHtml(page, config, { signal }), config, { requireTable: true }).length) throw fail();
 }
 
 module.exports = {

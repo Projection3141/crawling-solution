@@ -1,14 +1,68 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
+const { EventEmitter } = require('node:events');
 const os = require('node:os');
 const path = require('node:path');
-const { parseBrands, createBrandStore, koreaDay, validateExcel } = require('../electron/brand-collector');
+const { parseBrands, createBrandStore, createBrandCollector, koreaDay, validateExcel } = require('../electron/brand-collector');
 
 function directory(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'brand-test-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true })); return root;
 }
+
+test('과자생각 전용 계정으로 브랜드 목록을 조회하거나 다운로드할 수 없다', async t => {
+  const root = directory(t);
+  const brand = { id: '864', name: '가필드', url: 'https://www.cheonyu.com/brand/brandView.html?s3=864' };
+  createBrandStore(root).refresh([brand]);
+  const collector = createBrandCollector({ directory: root, getProxy: () => ({ server: 'http://127.0.0.1:1' }),
+    browserType: { launch: () => assert.fail('분류 검증 전에 브라우저가 시작되었습니다.') } });
+  const input = { accountId: 'member', accountPw: 'secret', accountMall: 'ccdome', proxyProfileId: 'proxy' };
+  await assert.rejects(collector.refresh(input), /공통 또는 천유/);
+  await assert.rejects(collector.collect({ ...input, brandIds: [brand.id] }), /공통 또는 천유/);
+  assert.equal(collector.snapshot().used, 0);
+});
+
+test('브랜드 수집은 같은 포트에서 다운로드 준비의 연결 오류와 로그인 만료를 복구한다', async t => {
+  const root = directory(t);
+  const brand = { id: '864', name: '가필드', url: 'https://www.cheonyu.com/brand/brandView.html?s3=864' };
+  const endpoints = [];
+  let attempts = 0;
+  let downloads = 0;
+  let logins = 0;
+  const collector = createBrandCollector({
+    directory: root, getProxy: () => ({ server: 'http://gw.dataimpulse.com:823', username: 'fixture', password: 'fixture' }),
+    login: async () => { logins++; },
+    prepareDownload: async page => {
+      if (++attempts === 1) throw new Error('net::ERR_NETWORK_CHANGED');
+      if (attempts === 2) throw Object.assign(new Error('로그인 만료'), { code: 'BRAND_LOGIN_REQUIRED' });
+      return () => {
+        downloads++;
+        page.emit('download', { suggestedFilename: () => 'fixture.xls',
+          saveAs: file => fs.promises.writeFile(file, '<table><tr><td>브랜드 상품</td></tr></table>') });
+      };
+    },
+    browserType: { launch: async () => ({
+      close: async () => {},
+      newContext: async ({ proxy }) => {
+        endpoints.push(proxy.server);
+        const page = Object.assign(new EventEmitter(), {
+          content: async () => `<div class="brand-list-view"><a href="${brand.url}">${brand.name}</a></div>`,
+        });
+        return { newPage: async () => page, request: { get: () => assert.fail('브랜드 수집 중 IP 확인 요청') } };
+      },
+    }) },
+  });
+  const input = { accountId: 'member', accountPw: 'fixture', accountMall: 'cheonyu', proxyProfileId: 'registered' };
+  assert.equal((await collector.refresh(input)).brands[0].id, brand.id);
+  const result = await collector.collect({ ...input, brandIds: [brand.id] });
+  assert.equal(result.results[0].success, true, result.results[0].error);
+  assert.equal(new Set(endpoints).size, 2);
+  assert.equal(attempts, 3);
+  assert.equal(logins, 3);
+  assert.equal(downloads, 1);
+  assert.equal(collector.snapshot().used, 1);
+});
 
 test('전체 브랜드: 중복 로고/이름 링크 병합, 범위 밖 링크 제외, s3 식별', () => {
   const brands = parseBrands(`<a href='/brand/brandView.html?s3=99'>외부</a><div class='brand-list-view'>

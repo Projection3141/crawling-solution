@@ -1,10 +1,11 @@
 // 수집과 분리된 브라우저에서 선택한 프록시로 URL을 한 번만 확인한다.
-const { chromium } = require("playwright");
+const { chromium } = require("rebrowser-playwright");
 const fs = require("node:fs/promises");
 const path = require("node:path");
 const { randomUUID } = require("node:crypto");
 const { isIP } = require("node:net");
 const { normalizeProxyCredentials, resolveUserAgent } = require("../src/config");
+const { ensureDataImpulseTaskProxy } = require("../src/utils/collection-proxy");
 const { getLightweightLaunchArgs } = require("../src/utils/browser");
 const { createSanitizer } = require("../src/utils/collection-diagnostics");
 const { requireProxyForUrl, isCheonyuUrl } = require("../src/utils/required-proxy");
@@ -168,9 +169,9 @@ function createConnectionTester({
     // 삭제되거나 잘못된 프로필은 직접 연결로 대체하지 않는다.
     const profile = profileId ? getProxy(profileId) : null;
     if (profileId && !profile) throw new Error("선택한 프록시를 찾을 수 없습니다.");
-    const proxy = profile ? normalizeProxyCredentials(profile, "테스트 프록시") : undefined;
+    const proxy = profile ? ensureDataImpulseTaskProxy(normalizeProxyCredentials(profile, "테스트 프록시"), profile.provider) : undefined;
     requireProxyForUrl(url, proxy, "천유 접속 테스트");
-    const sanitize = createSanitizer([proxy?.username, proxy?.password]);
+    const sanitize = createSanitizer([profile?.username, proxy?.username, proxy?.password]);
     const chromiumHeadless = input.browserMode === "chromium-headless";
     const showBrowser = !chromiumHeadless && input.showBrowser !== false;
     const userAgent = resolveUserAgent({}, env, "cheonyu");

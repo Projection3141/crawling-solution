@@ -8,8 +8,9 @@ test("장바구니 바코드는 천유 기존 상품의 옵션에만 반영된�
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), "cheonyu-option-barcode-archive-"));
   t.after(() => fs.rm(directory, { recursive: true, force: true }));
   process.env.PRODUCT_ARCHIVE_DIRECTORY = directory;
-  const { ARCHIVE_PATH, updateCheonyuOptionBarcodes, updateProductArchive } = require("../src/utils/product-archive");
+  const { ARCHIVE_PATH, COLLECTION_ARCHIVE_PATHS, updateCheonyuOptionBarcodes, updateProductArchive } = require("../src/utils/product-archive");
   const read = async () => JSON.parse(await fs.readFile(ARCHIVE_PATH, "utf8"));
+  await fs.mkdir(path.dirname(ARCHIVE_PATH), { recursive: true });
   await fs.writeFile(ARCHIVE_PATH, JSON.stringify({
     cheonyu: [
       { id: "101", type: "OPTION", barcode: "8800000000101", originalPrice: 1000,
@@ -23,6 +24,16 @@ test("장바구니 바코드는 천유 기존 상품의 옵션에만 반영된�
   }));
   await updateProductArchive([]);
   const expected = await read();
+  assert.equal(expected.cheonyu[0].sourceMall, "cheonyu", "normalize legacy product fields even on an empty update");
+  const files = [ARCHIVE_PATH, ...Object.values(COLLECTION_ARCHIVE_PATHS)];
+  const baselineTime = new Date("2001-01-01T00:00:00Z");
+  for (const file of files) await fs.utimes(file, baselineTime, baselineTime);
+  await updateProductArchive([], { source: "detail" });
+  for (const file of files) assert.equal((await fs.stat(file)).mtimeMs, baselineTime.getTime());
+  await fs.unlink(COLLECTION_ARCHIVE_PATHS.cheonyu);
+  await updateProductArchive([], { source: "detail" });
+  assert.deepEqual(JSON.parse(await fs.readFile(COLLECTION_ARCHIVE_PATHS.cheonyu, "utf8")), expected.cheonyu);
+  assert.equal((await fs.stat(ARCHIVE_PATH)).mtimeMs, baselineTime.getTime());
 
   const updated = { productId: "101", optionId: "11", optionText: "다른 이름", barcode: "0012345678901" };
   const newRow = { productId: "101", optionId: "12", optionText: "  파란색  ", barcode: "8800000000012" };

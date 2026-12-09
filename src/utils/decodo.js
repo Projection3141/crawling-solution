@@ -47,14 +47,15 @@ function canonicalIp(value) {
 
 // Probe on the configured context; a real exit-IP change invalidates that context.
 async function monitorDecodoSession(context, onFailure, { now = () => performance.now(), intervalMs = 30000, sleep = delay,
-  providerLabel = "Decodo", checkUrl = "https://ip.decodo.com/json", errorCode = "DECODO_SESSION_LOST" } = {}) {
-  const startedAt = now();
-  let expectedIp = "";
+  providerLabel = "Decodo", checkUrl = "https://ip.decodo.com/json", errorCode = "DECODO_SESSION_LOST", sessionState = {},
+  allowIpChanges = false } = {}) {
+  const startedAt = sessionState.startedAt ??= now();
   let lastConfirmedAt = null;
   let pending = null;
   let stopped = false;
   let terminalError = null;
   let timer;
+  const listeners = sessionState.listeners ??= new Set();
   const retryDelays = [1000, 2000];
   const probeHost = new URL(checkUrl).hostname;
   const diagnostic = (event, details) => recordDiagnostic(event, {
@@ -68,9 +69,17 @@ async function monitorDecodoSession(context, onFailure, { now = () => performanc
   });
   function ensureActive() {
     if (stopped) throw failure("SESSION_STOPPED", "세션 확인이 종료되었습니다.");
-    if (now() - startedAt >= (STICKY_MINUTES - 1) * 60000) {
+    if (sessionState.failed) throw sessionState.failed;
+    if (!allowIpChanges && now() - startedAt >= (STICKY_MINUTES - 1) * 60000) {
       throw failure("SESSION_EXPIRED", "스티키 세션 유효 시간이 끝났습니다.");
     }
+  }
+
+  function invalidate(error) {
+    if (stopped || terminalError) return;
+    terminalError = error;
+    clearInterval(timer);
+    onFailure(error);
   }
   // APIRequestContext errors may contain request headers. Preserve a safe classification,
   // never the raw exception/body (which can contain proxy credentials).
@@ -136,14 +145,17 @@ async function monitorDecodoSession(context, onFailure, { now = () => performanc
           ensureActive();
           const ip = await probe();
           ensureActive();
-          if (expectedIp && ip !== expectedIp) {
+          const expectedIp = sessionState.expectedIp;
+          const ipChanged = Boolean(expectedIp && ip !== expectedIp);
+          if (ipChanged && !allowIpChanges) {
             throw failure("SESSION_IP_CHANGED", "스티키 세션의 IP가 변경되었습니다.", false, { expectedIp, actualIp: ip });
           }
           const confirmedAt = now();
+          if (ipChanged) diagnostic("sticky-session-ip-changed", { expectedIp, actualIp: ip, ...ageDetails(confirmedAt) });
           diagnostic("sticky-session-confirmed", { ip, attempt, initial: !expectedIp, ...ageDetails(confirmedAt) });
-          expectedIp = ip;
+          sessionState.expectedIp = ip;
           lastConfirmedAt = confirmedAt;
-          return;
+          return ipChanged;
         } catch (error) {
           error.details = { ...error.details, attempt, ...ageDetails() };
           if (stopped || !error.retryable || attempt > retryDelays.length) throw error;
@@ -154,27 +166,37 @@ async function monitorDecodoSession(context, onFailure, { now = () => performanc
       }
     })().catch(cause => {
       if (stopped) throw cause;
+      if (terminalError) throw terminalError;
+      if (allowIpChanges) {
+        diagnostic("sticky-session-check-unavailable", { reason: cause.code, ...cause.details });
+        return false;
+      }
+      sessionState.failed ??= cause;
       const error = new Error(`${providerLabel}: ${cause.message} 작업을 중단했습니다. 저장된 페이지와 장바구니 상태를 확인하세요.`, { cause });
       error.code = errorCode;
       error.retryable = false;
       error.details = { reason: cause.code, ...cause.details };
       if (cause.details?.statusCode) error.statusCode = cause.details.statusCode;
-      terminalError = error;
-      clearInterval(timer);
       diagnostic("sticky-session-failed", error.details);
-      onFailure(error);
+      for (const listener of listeners) listener(error);
       throw error;
     }).finally(() => { pending = null; });
     return pending;
   }
-  await check();
+  listeners.add(invalidate);
+  try {
+    await check();
+  } catch (error) {
+    listeners.delete(invalidate);
+    throw error;
+  }
   timer = setInterval(() => { if (!stopped) void check().catch(() => {}); }, intervalMs);
   timer.unref?.();
   return {
     check,
     needsRenewal: () => now() - startedAt >= (STICKY_MINUTES - 10) * 60000,
-    stop() { stopped = true; clearInterval(timer); },
+    stop() { stopped = true; listeners.delete(invalidate); clearInterval(timer); },
   };
 }
 
-module.exports = { createDecodoProxy, monitorDecodoSession, STICKY_MINUTES };
+module.exports = { canonicalIp, createDecodoProxy, monitorDecodoSession, STICKY_MINUTES };

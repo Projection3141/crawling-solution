@@ -1,9 +1,10 @@
 const cheerio = require("cheerio");
 const { performance } = require("node:perf_hooks");
-const { resolvePageRange, collectListCandidates, collectCheonyuRestockPopup } = require("./site");
+const { collectCheonyuRestockPopup } = require("./site");
 const { requireLifecycleLogin } = require("./lifecycle-connection");
 const { createCheonyuPopupInventoryItems } = require("./cart-stock");
-const { gotoWithSiteRetry, sleepWithSignal, withSiteRetry } = require("../../utils/site-safety");
+const { sleepWithSignal, withSiteRetry } = require("../../utils/site-safety");
+const { gotoCheonyuWithRetry } = require("./request-limiter");
 const { describeDiagnosticPage } = require("../../utils/collection-diagnostics");
 const { throwIfAborted, isAbortError, formatMs } = require("../../utils/common");
 const { readRestockCursor, isNewRestock, createRestockCheckpoint } = require("../../utils/restock-collection-state");
@@ -143,7 +144,8 @@ function parseRestockPage(html, url, pageNo, config) {
 }
 
 async function navigate(page, url, config, signal) {
-  await gotoWithSiteRetry(page, url, { signal, label: "천유 상품 변동 확인", waitUntil: "domcontentloaded",
+  await gotoCheonyuWithRetry(page, url, { signal, listRequest: new URL(url).pathname === "/mypage/restock.html",
+    label: "천유 상품 변동 확인", waitUntil: "domcontentloaded",
     timeoutMs: config.navigationTimeoutMs, maxAttempts: 2, handoffProxyFailure: true });
   throwIfAborted(signal);
   const html = await page.content();
@@ -221,7 +223,7 @@ async function readRestockStock({ page, signal, monitor }, config, {
           report(`재입고 상품 ${product.productId} 팝업 대기 시간 초과 · ${action}`);
         },
         beforeAttempt: async ({ attempt, maxAttempts }) => {
-          await monitor.check();
+          await monitor?.check();
           if (attempt < maxAttempts) return;
           const refreshedHtml = await navigate(page, url, config, signal);
           const refreshed = parseRestockPage(refreshedHtml, url, pageNo, config);
@@ -368,88 +370,58 @@ async function collectParallelRestock(connections, config, { onProgress, onCycle
       elapsedMs, elapsedText: formatMs(elapsedMs) } };
 }
 
-async function collectProductChanges(connection, config, { onProgress, onCycleArchive, now = () => new Date() }) {
+async function collectRestock(connection, config, { onProgress, onCycleArchive, now = () => new Date() }) {
   const startedAt = performance.now();
   const { signal } = connection;
   const products = [], inventoryItems = [];
-  let scannedCount = 0, restockCheckpoint = null;
-  let pageRange;
+  let scannedCount = 0;
   const seen = new Set(), signatures = new Set();
-  if (config.changeType === "soldOut") {
-    const listConfig = { ...config, category: "-1", pageStart: 1, pageEnd: 0 };
-    const detection = await connection.read(1, current =>
-      resolvePageRange(current.page, listConfig, current.signal));
-    pageRange = detection.pageRange;
-    for (let pageNo = 1; pageNo <= pageRange.pageEnd; pageNo++) {
-      throwIfAborted(signal);
-      if (pageNo > 1) await sleepWithSignal(config.requestDelayMs, signal);
-      const all = await connection.read(pageNo, async current => {
-        const listing = await collectListCandidates(current.page, pageNo, listConfig,
-          pageNo === 1 ? detection.firstPageHtml : null, current.signal);
-        requireLifecycleLogin(listing.html, "품절 확인 중 로그인 상태가 해제되었습니다.");
-        return parseSoldOutPage(listing.html, pageNo, config);
-      });
-      if (!all.length) throw new Error(`${pageNo}페이지에서 전체 상품 목록을 확인하지 못했습니다.`);
-      const unique = all.filter(product => !seen.has(product.productId));
-      if (!unique.length) throw new Error("전체 상품 목록이 반복되었습니다.");
-      for (const product of unique) seen.add(product.productId);
-      scannedCount += unique.length;
-      const soldOut = unique.filter(product => product.isSoldOut);
-      products.push(...soldOut);
-      Object.assign(pageRange, { collectedLastPage: pageNo, collectedPageCount: pageNo });
-      onProgress({ stage: "collecting", currentPage: pageNo, pageRange: { ...pageRange }, collectedProductCount: scannedCount,
-        soldOutProductCount: products.length, message: `상품 변동 · 품절 · ${pageNo}페이지 품절 ${soldOut.length}개 확인` });
-      throwIfAborted(signal);
-      await onCycleArchive?.({ cycleNo: pageNo, pageRange: { ...pageRange }, products: soldOut, inventoryItems: [] });
-    }
-  } else {
-    const days = config.changeType === "restock90" ? 90 : 30;
-    const state = await readRestockCursor(config);
-    const checkedAt = now().toISOString();
-    const entry = await findRestockEntry(connection, config);
-    const newestDateProducts = [];
-    let lastDate = Infinity;
-    pageRange = restockPageRange(days);
-    for (let pageNo = 1; pageNo <= pageRange.pageEnd; pageNo++) {
-      throwIfAborted(signal);
-      if (pageNo > 1) await sleepWithSignal(config.requestDelayMs, signal);
-      const url = buildRestockUrl(entry, days, pageNo);
-      const result = await connection.read(pageNo, async current => {
-        const { page, signal: attemptSignal } = current;
-        const html = await navigate(page, url, config, attemptSignal);
-        const listing = parseRestockPage(html, url, pageNo, config);
-        const result = planRestockPage(listing, { cursor: state.cursor, seen, signatures, newestDateProducts, lastDate });
-        const stock = await readRestockStock(current, config, { url, pageNo, signature: result.signature, targets: result.targets, days,
-          lastPage: result.lastPage,
-          report: message => onProgress({ stage: "collecting", currentPage: pageNo, pageRange: { ...pageRange },
-            collectedProductCount: scannedCount + result.scanned.length, message }) });
-        return { ...result, ...stock };
-      });
-      throwIfAborted(signal);
-      Object.assign(pageRange, { pageEnd: Math.max(pageRange.pageEnd, result.lastPage),
-        collectedLastPage: pageNo, collectedPageCount: pageNo,
-        stopReason: result.reachedBoundary ? "restock-boundary" : "completed-range" });
-      await onCycleArchive?.({ cycleNo: pageNo, pageRange: { ...pageRange },
-        completedPages: [pageNo], products: result.targets, inventoryItems: result.rows });
-      signatures.add(result.signature);
-      lastDate = result.nextLastDate;
-      newestDateProducts.push(...result.newestOnPage);
-      for (const product of result.scanned) seen.add(product.productId);
-      scannedCount += result.scanned.length;
-      products.push(...result.targets);
-      inventoryItems.push(...result.rows);
-      if (result.reachedBoundary) break;
-    }
-    restockCheckpoint = createRestockCheckpoint(state, newestDateProducts, checkedAt);
+  const days = config.changeType === "restock90" ? 90 : 30;
+  const state = await readRestockCursor(config);
+  const checkedAt = now().toISOString();
+  const entry = await findRestockEntry(connection, config);
+  const newestDateProducts = [];
+  let lastDate = Infinity;
+  const pageRange = restockPageRange(days);
+  for (let pageNo = 1; pageNo <= pageRange.pageEnd; pageNo++) {
+    throwIfAborted(signal);
+    if (pageNo > 1) await sleepWithSignal(config.requestDelayMs, signal);
+    const url = buildRestockUrl(entry, days, pageNo);
+    const result = await connection.read(pageNo, async current => {
+      const { page, signal: attemptSignal } = current;
+      const html = await navigate(page, url, config, attemptSignal);
+      const listing = parseRestockPage(html, url, pageNo, config);
+      const result = planRestockPage(listing, { cursor: state.cursor, seen, signatures, newestDateProducts, lastDate });
+      const stock = await readRestockStock(current, config, { url, pageNo, signature: result.signature, targets: result.targets, days,
+        lastPage: result.lastPage,
+        report: message => onProgress({ stage: "collecting", currentPage: pageNo, pageRange: { ...pageRange },
+          collectedProductCount: scannedCount + result.scanned.length, message }) });
+      return { ...result, ...stock };
+    });
+    throwIfAborted(signal);
+    Object.assign(pageRange, { pageEnd: Math.max(pageRange.pageEnd, result.lastPage),
+      collectedLastPage: pageNo, collectedPageCount: pageNo,
+      stopReason: result.reachedBoundary ? "restock-boundary" : "completed-range" });
+    await onCycleArchive?.({ cycleNo: pageNo, pageRange: { ...pageRange },
+      completedPages: [pageNo], products: result.targets, inventoryItems: result.rows });
+    signatures.add(result.signature);
+    lastDate = result.nextLastDate;
+    newestDateProducts.push(...result.newestOnPage);
+    for (const product of result.scanned) seen.add(product.productId);
+    scannedCount += result.scanned.length;
+    products.push(...result.targets);
+    inventoryItems.push(...result.rows);
+    if (result.reachedBoundary) break;
   }
+  const restockCheckpoint = createRestockCheckpoint(state, newestDateProducts, checkedAt);
   throwIfAborted(signal);
   const elapsedMs = performance.now() - startedAt;
   return { products, inventoryItems, detailItems: [], popupOptionItems: [], productSummaries: [], restockCheckpoint,
     summary: { mall: config.mall, collectionKind: "changes", changeType: config.changeType, collectionMode: "general",
       pageRange, collectedProductCount: scannedCount, targetProductCount: products.length,
-      soldOutProductCount: config.saleStatusOnly ? products.length : 0, productSummaryCount: 0,
+      soldOutProductCount: 0, productSummaryCount: 0,
       elapsedMs, elapsedText: formatMs(elapsedMs) } };
 }
 
 module.exports = { parseSoldOutPage, findPageLink, normalizeRestockDate, buildRestockUrl, parseRestockPage,
-  collectProductChanges, collectParallelRestock };
+  collectRestock, collectParallelRestock };

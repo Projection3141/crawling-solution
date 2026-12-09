@@ -4,9 +4,12 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
-const { chromium } = require("playwright");
+const { chromium } = require("rebrowser-playwright");
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "lifecycle-test-"));
 process.env.PRODUCT_ARCHIVE_DIRECTORY = path.join(root, "archive");
+const { ARCHIVE_PATH } = require("../src/utils/archive-layout");
+fs.mkdirSync(path.dirname(ARCHIVE_PATH), { recursive: true });
+fs.writeFileSync(ARCHIVE_PATH, JSON.stringify({ cheonyu: [], ccdome: [] }));
 after(() => {
   assert.ok(root.startsWith(path.join(os.tmpdir(), "lifecycle-test-")));
   fs.rmSync(root, { recursive: true, force: true });
@@ -31,6 +34,18 @@ function config(kind, extra = {}) {
     pageStart: 1, pageEnd: 0, pageSize: 2, showBrowser: false, detailRequestDelayMs: 0,
     requestDelayMs: 0, outDir: root, ...extra }, {}, root);
 }
+
+test("Cheonyu collection rejects missing and bypassed proxies before launching a browser", async () => {
+  const { runCheonyuLifecycle } = require("../src/malls/cheonyu/lifecycle-collection");
+  const browserType = { launch: () => assert.fail("proxy validation must precede browser launch") };
+  const inventory = config("inventory", { accountId: "member", accountPw: "fixture" });
+  for (const proxy of [null, { server: "" }, { ...inventory.proxy, bypass: "*.cheonyu.com" }]) {
+    for (const kind of ["newProducts", "inventory", "changes"]) {
+      await assert.rejects(runCheonyuLifecycle({ ...inventory, collectionKind: kind, proxy }, { browserType }), /프록시/);
+    }
+    await assert.rejects(runCheonyuLifecycle(inventory, { browserType, workerConfigs: [{ ...inventory, proxy }] }), /프록시/);
+  }
+});
 
 test("new collection enforces authentication and Decodo policies at the backend", () => {
   const initial = config("initial", { accountId: "unused", accountPw: "unused-secret", collectionMode: "general" });
@@ -78,8 +93,9 @@ test("DataImpulse preserves targeting, removes old session settings and isolates
   for (const kind of ["initial", "longTerm"]) {
     const run = config(kind, input);
     assert.equal(run.proxyProvider, "dataimpulse");
-    assert.equal(run.proxy.server, "http://gw.dataimpulse.com:823");
-    assert.equal(run.proxy.username, "fixture__cr.kr;asn.123");
+    const port = Number(new URL(run.proxy.server).port);
+    assert.ok(port >= 10000 && port <= 20000);
+    assert.equal(run.proxy.username, "fixture__cr.kr;asn.123;sessttl.60");
     assert.equal(run.accountId, "");
     assert.deepEqual(run.proxyRotation, []);
   }
@@ -89,12 +105,28 @@ test("DataImpulse preserves targeting, removes old session settings and isolates
   assert.ok(port >= 10000 && port <= 20000);
   assert.notEqual(port, 10001);
   const ports = new Set([port]);
-  for (let i = 0; i < 30; i++) ports.add(Number(new URL(createCollectionProxy(run.proxy, true, "dataimpulse").server).port));
-  assert.equal(ports.size, 31, "parallel and renewed sessions must not share ports");
+  assert.equal(createCollectionProxy(run.proxy, true, "dataimpulse"), run.proxy);
+  for (let i = 0; i < 30; i++) ports.add(Number(new URL(config("initial", input).proxy.server).port));
+  assert.equal(ports.size, 31, "independent jobs must not share ports");
   assert.equal(toSafeConfig(run).proxyProvider, "dataimpulse");
   assert.doesNotMatch(JSON.stringify(toSafeConfig(run)), /proxy-secret|member-secret|fixture__/);
   assert.throws(() => config("initial", { ...input, cheonyuProxyProvider: "decodo" }), /Decodo Residential/);
   assert.throws(() => config("initial", { ...input, cheonyuProxyServer: "http://gw.dataimpulse.com:824" }), /gw.dataimpulse/);
+});
+
+test("DataImpulse 일반 수집은 작업 포트를 고정하고 다른 프로필의 순환 목록에는 포함되지 않는다", () => {
+  const profiles = [
+    { profileId: "static", server: "http://proxy.test:8000" },
+    { profileId: "provider", server: "http://gw.dataimpulse.com:823", username: "fixture", password: "test" },
+  ];
+  const account = { accountId: "fixture", accountPw: "test", cheonyuProxyRotation: profiles };
+  const fixed = config("", { ...account, cheonyuProxyServer: profiles[1].server });
+  const next = config("", { ...account, cheonyuProxyServer: profiles[1].server });
+  assert.notEqual(fixed.proxy.server, next.proxy.server);
+  assert.deepEqual(fixed.proxyRotation, []);
+  const legacy = config("", { ...account, cheonyuProxyServer: profiles[0].server });
+  assert.equal(legacy.proxy.server, profiles[0].server);
+  assert.deepEqual(legacy.proxyRotation.map(profile => profile.proxyProfileId), ["static"]);
 });
 
 test("DataImpulse IP checks use the selected session and stop repetition on IP loss or expiry", async () => {

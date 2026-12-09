@@ -18,14 +18,22 @@ const elements = {
   accountHelp: document.querySelector("#accountHelp"),
   openAccountManagerButton: document.querySelector("#openAccountManagerButton"),
   accountManagerModal: document.querySelector("#accountManagerModal"),
+  accountManagerMessage: document.querySelector("#accountManagerMessage"),
   closeAccountManagerButton: document.querySelector("#closeAccountManagerButton"),
   cancelAccountManagerButton: document.querySelector("#cancelAccountManagerButton"),
   accountRegisterName: document.querySelector("#accountRegisterName"),
+  accountRegisterMall: document.querySelector("#accountRegisterMall"),
   accountRegisterId: document.querySelector("#accountRegisterId"),
   accountRegisterPw: document.querySelector("#accountRegisterPw"),
   registerAccountButton: document.querySelector("#registerAccountButton"),
+  cheonyuSignupButtons: [
+    document.querySelector("#runTestAccountSignupButton"),
+    document.querySelector("#runPhoneAccountSignupButton"),
+  ],
   accountList: document.querySelector("#accountList"),
   collectionMode: document.querySelector("#collectionMode"),
+  individualProductId: document.querySelector("#individualProductId"),
+  individualCollectKind: document.querySelector("#individualCollectKind"),
   collectionModeHelp: document.querySelector("#collectionModeHelp"),
   generalGuide: document.querySelector("#generalGuide"),
   detailGuide: document.querySelector("#detailGuide"),
@@ -75,6 +83,11 @@ const elements = {
   uploadApiUrl: document.querySelector("#uploadApiUrl"),
   uploadApiUrlHelp: document.querySelector("#uploadApiUrlHelp"),
   saveUploadApiUrlButton: document.querySelector("#saveUploadApiUrlButton"),
+  cheonyuRequestLimitsForm: document.querySelector("#cheonyuRequestLimitsForm"),
+  cheonyuListConcurrency: document.querySelector("#cheonyuListConcurrency"),
+  cheonyuListStartIntervalMs: document.querySelector("#cheonyuListStartIntervalMs"),
+  saveCheonyuRequestLimitsButton: document.querySelector("#saveCheonyuRequestLimitsButton"),
+  cheonyuRequestLimitsStatus: document.querySelector("#cheonyuRequestLimitsStatus"),
   sendTestNotificationButton: document.querySelector("#sendTestNotificationButton"),
   testNotificationStatus: document.querySelector("#testNotificationStatus"),
   pageStart: document.querySelector("#pageStart"),
@@ -162,13 +175,13 @@ const connectionTestView = window.createConnectionTestView({
 const brandCollectionView = window.createBrandCollectionView({
   document,
   getApi: () => window.collectorApp,
-  getAccounts: () => state.accounts,
+  getAccounts: () => getAccountsForMall("cheonyu"),
 });
 
 const optionBarcodeView = window.createOptionBarcodeView({
   document,
   getApi: () => window.collectorApp,
-  getAccounts: () => state.accounts,
+  getAccounts: () => getAccountsForMall("cheonyu"),
 });
 
 const RUNNING_STATUSES = new Set([
@@ -178,6 +191,7 @@ const RUNNING_STATUSES = new Set([
 ]);
 const lifecycleCollectionView = window.createLifecycleCollectionView({
   document, getState: () => state, chooseOutput: chooseOutputDirectory,
+  getAccounts: () => getAccountsForMall("cheonyu"),
   getOutputDirectory: () => elements.outputDirectory.value,
   start: async payload => {
     if (Array.isArray(payload)) await startCollectionBatch(payload);
@@ -185,6 +199,12 @@ const lifecycleCollectionView = window.createLifecycleCollectionView({
     switchView("runs");
   },
 });
+
+const oliveYoungCollectionView = window.createOliveYoungCollectionView({
+  document,
+  getApi: () => window.collectorApp,
+});
+const individualView = window.createIndividualCollectionView({ form: elements.form, elements, getState: () => state, getMall: getSelectedMall });
 
 function createAccountId() {
   return `account_${Date.now()}_${Math.random().toString(16).slice(2)}`;
@@ -235,6 +255,10 @@ function getOpenAiProfile(profileId) {
   ) || null;
 }
 
+function isDataImpulseProfile(profile) {
+  return profile?.provider === "dataimpulse" || /^(?:https?:\/\/)?gw\.dataimpulse\.com(?::|\/|$)/i.test(profile?.server || "");
+}
+
 function setManagerMessage(element, message = "", type = "error") {
   if (!element) return;
 
@@ -276,7 +300,7 @@ function renderProxyProfileSelects(preferredId = null) {
     for (const profile of profiles) {
       const option = document.createElement("option");
       option.value = profile.id;
-      option.textContent = profile.name + (profile.includeInRotation === false ? " (수집 순환 제외)" : "");
+      option.textContent = profile.name + (profile.includeInRotation === false && !isDataImpulseProfile(profile) ? " (수집 순환 제외)" : "");
       select.append(option);
     }
 
@@ -290,8 +314,14 @@ function renderProxyProfileSelects(preferredId = null) {
   }
 
   const selected = getProxyProfile(selectedId);
+  if (elements.proxyRotationPages) {
+    elements.proxyRotationPages.disabled = isDataImpulseProfile(selected) ||
+      elements.collectionMode?.value === "individual" || elements.mall?.value !== "cheonyu";
+  }
   elements.cheonyuProxyHelp.textContent = selected
-    ? selected.includeInRotation === false
+    ? isDataImpulseProfile(selected)
+      ? `${selected.name}은 실행마다 새 스티키 연결을 사용합니다. 실행 중에는 프록시를 교체하지 않습니다.`
+      : selected.includeInRotation === false
       ? `수집 순환에서 제외된 프록시지만 천유 계정 생성에는 사용됩니다. 수집에 사용하려면 포함 설정을 켜거나 다른 프록시를 선택하세요.`
       : `${selected.name}은 천유 계정 생성에 사용되며 수집은 이 프록시부터 순환합니다. 교체 간격은 고급 공통 설정에서 지정합니다.`
     : "천유 수집·장바구니·계정 생성에는 프록시 선택이 필수입니다. 미선택 시 실행하지 않습니다.";
@@ -372,50 +402,68 @@ function renderCartAccountSelects() {
     emptyOption.textContent = `${target.label} 계정 선택 안 함`;
     target.select.append(emptyOption);
 
-    for (const account of state.accounts) {
+    const accounts = getAccountsForMall(target.site);
+    for (const account of accounts) {
       const option = document.createElement("option");
       option.value = account.id;
       option.textContent = `${account.name} (${account.loginId})`;
       target.select.append(option);
     }
 
-    if (state.accounts.some((account) => account.id === previousValue)) {
+    if (accounts.some((account) => account.id === previousValue)) {
       target.select.value = previousValue;
+    } else {
+      localStorage.removeItem(CART_ACCOUNT_STORAGE_KEYS[target.site]);
     }
   }
 }
 
 function loadAccounts() {
   state.accounts = readStoredAccounts();
-  renderAccountSelect();
+  renderAccountSelectors();
   renderAccountList();
-  renderCartAccountSelects();
+}
+
+function getAccountsForMall(mall) {
+  return state.accounts.filter(account => !account.mall || account.mall === mall);
+}
+
+function getSelectedMall() {
+  return elements.mall.value || state.defaults?.envDefaults?.mall || "cheonyu";
 }
 
 function getSelectedAccount() {
   const selectedId = elements.accountSelect.value;
   if (!selectedId) return null;
-  return state.accounts.find((account) => account.id === selectedId) || null;
+  return getAccountsForMall(getSelectedMall()).find(account => account.id === selectedId) || null;
+}
+
+function renderAccountSelectors() {
+  renderAccountSelect();
+  renderCartAccountSelects();
+  brandCollectionView.setAccounts();
+  optionBarcodeView.setAccounts();
+  lifecycleCollectionView.refresh();
+  void individualView.sync();
 }
 
 function renderAccountSelect() {
-  brandCollectionView.setAccounts();
-  optionBarcodeView.setAccounts();
+  const accounts = getAccountsForMall(getSelectedMall());
   const savedSelectedId = localStorage.getItem(SELECTED_ACCOUNT_STORAGE_KEY) || "";
   const currentValue = elements.accountSelect.value || savedSelectedId;
-  const hasSavedAccount = state.accounts.some((account) => account.id === currentValue);
+  const hasSavedAccount = accounts.some((account) => account.id === currentValue);
 
   elements.accountSelect.replaceChildren();
 
   const placeholder = document.createElement("option");
   placeholder.value = "";
-  placeholder.textContent = state.accounts.length ? "등록 계정 선택" : "계정을 먼저 등록하세요";
+  placeholder.textContent = accounts.length ? "등록 계정 선택" : "계정을 먼저 등록하세요";
   elements.accountSelect.append(placeholder);
 
-  for (const account of state.accounts) {
+  for (const account of accounts) {
     const option = document.createElement("option");
     option.value = account.id;
-    const duplicateName = state.accounts.some(item => item.id !== account.id && item.name === account.name);
+    const duplicateName = accounts.some(item => item.id !== account.id && item.name === account.name);
     option.textContent = duplicateName ? `${account.name} (${account.loginId})` : account.name;
     elements.accountSelect.append(option);
   }
@@ -448,7 +496,20 @@ function renderAccountList() {
     loginId.textContent = `ID: ${account.loginId}`;
     password.textContent = `PW: ${String(account.password ?? "")}`;
 
-    info.append(name, loginId, password);
+    const scopeField = document.createElement("label");
+    scopeField.className = "account-scope-field";
+    const scopeLabel = document.createElement("span");
+    scopeLabel.textContent = "수집 분류";
+    const scope = document.createElement("select");
+    scope.setAttribute("aria-label", `${account.name} 계정의 수집 분류`);
+    for (const option of elements.accountRegisterMall.options) {
+      scope.append(option.cloneNode(true));
+    }
+    scope.value = account.mall || "";
+    scope.addEventListener("change", () => updateAccountMall(account.id, scope.value));
+    scopeField.append(scopeLabel, scope);
+
+    info.append(name, loginId, password, scopeField);
 
     const actions = document.createElement("div");
     actions.className = "account-actions";
@@ -482,18 +543,27 @@ function updateAccountHelp() {
 
   localStorage.removeItem(SELECTED_ACCOUNT_STORAGE_KEY);
 
-  elements.accountHelp.textContent = state.accounts.length
+  elements.accountHelp.textContent = getAccountsForMall(getSelectedMall()).length
     ? "수집에 사용할 등록 계정을 선택하세요."
-    : "계정을 한 개 이상 등록한 뒤 선택해야 수집할 수 있습니다.";
+    : "이 쇼핑몰에서 사용할 수 있는 계정을 한 개 이상 등록한 뒤 선택하세요.";
 }
 
-function saveRegisteredAccount({ name, loginId, password }, { select = false, date = new Date() } = {}) {
+function selectRegisteredAccount(accountId) {
+  if (Array.from(elements.accountSelect.options).some(option => option.value === accountId)) {
+    elements.accountSelect.value = accountId;
+    updateAccountHelp();
+    individualView.rememberAccount();
+  }
+}
+
+function saveRegisteredAccount({ name, loginId, password, mall = "" }, { select = false, date = new Date() } = {}) {
   const timestamp = date.toISOString();
   const account = {
     id: createAccountId(),
     name,
     loginId,
     password,
+    mall,
     createdAt: timestamp,
     updatedAt: timestamp,
   };
@@ -501,13 +571,9 @@ function saveRegisteredAccount({ name, loginId, password }, { select = false, da
   writeStoredAccounts(accounts);
   state.accounts = accounts;
 
-  renderAccountSelect();
-  if (select) {
-    elements.accountSelect.value = account.id;
-    updateAccountHelp();
-  }
+  renderAccountSelectors();
+  if (select) selectRegisteredAccount(account.id);
   renderAccountList();
-  renderCartAccountSelects();
   return account;
 }
 
@@ -520,7 +586,7 @@ function registerCreatedCheonyuAccount({ id, pw }) {
     day: "2-digit",
   }).formatToParts(date);
   const dateCode = ["year", "month", "day"].map(type => parts.find(part => part.type === type).value).join("");
-  return saveRegisteredAccount({ name: `천유_${dateCode}`, loginId: id, password: pw }, { date });
+  return saveRegisteredAccount({ name: `천유_${dateCode}`, loginId: id, password: pw, mall: "cheonyu" }, { date });
 }
 
 
@@ -530,11 +596,11 @@ function registerCreatedCheonyuAccount({ id, pw }) {
  * - 중복 실행 방지
  * - 생성 결과 반환
  */
-async function createCheonyuAccount(event) {
-  const button = event.currentTarget;
+async function createCheonyuAccount() {
+  const buttons = elements.cheonyuSignupButtons;
   const status = document.querySelector("#testAccountSignupStatus");
 
-  if (button.disabled) {
+  if (buttons.some(button => button.disabled)) {
     return { outcome: "busy" };
   }
 
@@ -545,7 +611,7 @@ async function createCheonyuAccount(event) {
     return { outcome: "failed" };
   }
 
-  button.disabled = true;
+  for (const button of buttons) button.disabled = true;
   status.hidden = false;
   status.textContent = "천유 계정 생성을 진행합니다.";
 
@@ -559,6 +625,9 @@ async function createCheonyuAccount(event) {
     if (canceled) {
       status.textContent = "가입 확인이 취소되었습니다.";
       return { outcome: "canceled" };
+    }
+    if (typeof id !== "string" || !id || typeof pw !== "string" || !pw) {
+      throw new Error("생성된 천유 계정 정보를 확인하지 못했습니다.");
     }
 
     /** 3. 생성된 계정을 기존 목록에 등록 */
@@ -576,7 +645,7 @@ async function createCheonyuAccount(event) {
       status.textContent =
         `가입을 완료했지만 등록 계정 목록에 추가하지 못했습니다. ID ${id}`;
 
-      return { outcome: "failed" };
+      return { outcome: "success", listRegistrationFailed: true };
     }
   } catch (error) {
     status.textContent =
@@ -588,51 +657,76 @@ async function createCheonyuAccount(event) {
     };
   } finally {
     /** 4. 수동 버튼 잠금 해제 */
-    button.disabled = false;
+    for (const button of buttons) button.disabled = false;
   }
 }
 
 
 function registerAccount() {
-  clearError();
-  clearSuccess();
-
   const name = normalizeText(elements.accountRegisterName.value);
+  const mall = elements.accountRegisterMall.value;
   const loginId = normalizeText(elements.accountRegisterId.value);
   const password = String(elements.accountRegisterPw.value || "");
 
   if (!name) {
-    showError("등록할 이름을 입력하세요.");
+    setManagerMessage(elements.accountManagerMessage, "등록할 이름을 입력하세요.");
     return;
   }
 
   if (!loginId) {
-    showError("계정 ID를 입력하세요.");
+    setManagerMessage(elements.accountManagerMessage, "계정 ID를 입력하세요.");
     return;
   }
 
   if (!password) {
-    showError("계정 비밀번호를 입력하세요.");
+    setManagerMessage(elements.accountManagerMessage, "계정 비밀번호를 입력하세요.");
     return;
   }
 
   if (state.accounts.some((account) => account.name === name)) {
-    showError("이미 같은 이름의 계정이 있습니다.");
+    setManagerMessage(elements.accountManagerMessage, "이미 같은 이름의 계정이 있습니다.");
     return;
   }
 
-  saveRegisteredAccount({ name, loginId, password }, { select: true });
+  try {
+    saveRegisteredAccount({ name, loginId, password, mall }, { select: true });
+  } catch {
+    setManagerMessage(elements.accountManagerMessage, "계정을 등록하지 못했습니다. 등록 목록과 저장 공간을 확인하세요.");
+    return;
+  }
 
   elements.accountRegisterName.value = "";
+  elements.accountRegisterMall.value = "";
   elements.accountRegisterId.value = "";
   elements.accountRegisterPw.value = "";
 
-  showSuccess(`"${name}" 계정을 등록했습니다.`);
+  setManagerMessage(elements.accountManagerMessage, `"${name}" 계정을 등록했습니다.`, "success");
+}
+
+function updateAccountMall(accountId, mall) {
+  const accounts = readStoredAccounts();
+  const account = accounts.find(item => item.id === accountId);
+  if (!account) {
+    loadAccounts();
+    setManagerMessage(elements.accountManagerMessage, "이미 삭제된 계정입니다.");
+    return;
+  }
+  account.mall = mall;
+  account.updatedAt = new Date().toISOString();
+  try {
+    writeStoredAccounts(accounts);
+  } catch {
+    renderAccountList();
+    setManagerMessage(elements.accountManagerMessage, "계정 분류를 저장하지 못했습니다.");
+    return;
+  }
+  state.accounts = accounts;
+  renderAccountSelectors();
+  setManagerMessage(elements.accountManagerMessage, `"${account.name}" 계정의 수집 분류를 변경했습니다.`, "success");
 }
 
 function renameAccount(accountId) {
-  clearError();
-  clearSuccess();
+  setManagerMessage(elements.accountManagerMessage);
 
   const account = state.accounts.find((item) => item.id === accountId);
   if (!account) return;
@@ -642,7 +736,7 @@ function renameAccount(accountId) {
   if (!nextName || nextName === account.name) return;
 
   if (state.accounts.some((item) => item.id !== accountId && item.name === nextName)) {
-    showError("이미 같은 이름의 계정이 있습니다.");
+    setManagerMessage(elements.accountManagerMessage, "이미 같은 이름의 계정이 있습니다.");
     return;
   }
 
@@ -657,17 +751,14 @@ function renameAccount(accountId) {
   );
 
   writeStoredAccounts(state.accounts);
-  renderAccountSelect();
-  elements.accountSelect.value = accountId;
-  updateAccountHelp();
+  renderAccountSelectors();
+  selectRegisteredAccount(accountId);
   renderAccountList();
-  renderCartAccountSelects();
-  showSuccess("계정 이름을 변경했습니다.");
+  setManagerMessage(elements.accountManagerMessage, "계정 이름을 변경했습니다.", "success");
 }
 
 function deleteAccount(accountId) {
-  clearError();
-  clearSuccess();
+  setManagerMessage(elements.accountManagerMessage);
 
   const account = state.accounts.find((item) => item.id === accountId);
   if (!account) return;
@@ -684,16 +775,13 @@ function deleteAccount(accountId) {
     localStorage.removeItem(SELECTED_ACCOUNT_STORAGE_KEY);
   }
 
-  renderAccountSelect();
+  renderAccountSelectors();
   renderAccountList();
-  renderCartAccountSelects();
-  updateAccountHelp();
-  showSuccess("계정을 삭제했습니다.");
+  setManagerMessage(elements.accountManagerMessage, "계정을 삭제했습니다.", "success");
 }
 
 function openAccountManager() {
-  clearError();
-  clearSuccess();
+  setManagerMessage(elements.accountManagerMessage);
   elements.accountManagerModal.hidden = false;
   elements.accountRegisterName.focus();
 }
@@ -711,7 +799,7 @@ function applyCredentialProfiles(summary, selections = {}) {
     const selected = state.credentialProfiles.proxies.find(
       (profile) => profile.id === plan.basePayload?.proxyProfileId,
     );
-    if (selected?.includeInRotation === false) clearRepeatPlan(runId);
+    if (selected?.includeInRotation === false && !isDataImpulseProfile(selected)) clearRepeatPlan(runId);
   }
 
   renderProxyProfileSelects(
@@ -727,6 +815,8 @@ function applyCredentialProfiles(summary, selections = {}) {
   renderProxyProfileList();
   renderOpenAiProfileList();
   connectionTestView.setProxies(state.credentialProfiles.proxies);
+  oliveYoungCollectionView.setCredentialProfiles(state.credentialProfiles);
+  individualView.setWorker(state.applicationState?.archiveWorker);
 }
 
 async function loadCredentialProfiles() {
@@ -741,8 +831,10 @@ function updateProxyProviderForm(setDefaultServer = false) {
   elements.proxyRegisterServer.placeholder = server || "host:port";
   if (setDefaultServer) elements.proxyRegisterServer.value = server;
   elements.proxyProviderHelp.textContent = provider === "other"
-    ? "기존 ISP 등 다른 프록시를 등록합니다. 새 수집은 Decodo와 DataImpulse만 지원합니다."
-    : `${provider === "decodo" ? "Decodo" : "DataImpulse"}: ${server} · 로그인 수집은 60분 스티키 세션을 자동 적용합니다.`;
+    ? "기존 ISP 등 다른 프록시를 등록합니다. 새 수집(천유)은 Decodo와 DataImpulse만 지원합니다."
+    : provider === "dataimpulse"
+      ? `DataImpulse: ${server} · 실행마다 새 60분 스티키 세션을 자동 적용합니다.`
+      : `Decodo: ${server} · 로그인 수집은 60분 스티키 세션을 자동 적용합니다.`;
 }
 
 function resetProxyProfileForm() {
@@ -802,9 +894,11 @@ function renderProxyProfileList() {
       : "인증: 사용 안 함";
     info.append(name, server, authentication);
     const rotation = document.createElement("span");
-    rotation.textContent = profile.includeInRotation === false
-      ? "수집 순환 제외 · 테스트 가능"
-      : "수집 순환 포함";
+    if (isDataImpulseProfile(profile)) {
+      rotation.textContent = "실행마다 스티키 세션 할당";
+    } else {
+      rotation.textContent = profile.includeInRotation === false ? "수집 순환 제외 · 테스트 가능" : "수집 순환 포함";
+    }
     info.append(rotation);
 
     const actions = document.createElement("div");
@@ -1167,10 +1261,6 @@ function buildPayload() {
     payload.mall = elements.mall.value;
   }
 
-  if (elements.category.value.trim()) {
-    payload.category = elements.category.value.trim();
-  }
-
   const selectedAccount = getSelectedAccount();
   if (!selectedAccount) throw new Error("계정을 한 개 이상 등록하고 수집에 사용할 계정을 선택하세요.");
 
@@ -1179,10 +1269,11 @@ function buildPayload() {
     payload.accountPw = selectedAccount.password;
     payload.accountName = selectedAccount.name;
     payload.localCredentialId = selectedAccount.id;
+    payload.accountMall = selectedAccount.mall || "";
   }
 
-  payload.collectionMode = elements.collectionMode.value === "detail" ? "detail" : "general";
-  payload.executionOptions = getExecutionOptions();
+  payload.collectionMode = elements.collectionMode.value;
+  payload.executionOptions = payload.collectionMode === "individual" ? { runMode: "once" } : getExecutionOptions();
 
   if (["show", "show-no-images"].includes(elements.browserMode.value)) {
     payload.showBrowser = true;
@@ -1193,11 +1284,22 @@ function buildPayload() {
     payload.showBrowser = false;
   }
 
-  setNumberIfPresent(payload, "pageStart", elements.pageStart);
-  setNumberIfPresent(payload, "pageEnd", elements.pageEnd);
-
   const effectiveMall =
     elements.mall.value || state.defaults?.envDefaults?.mall || "cheonyu";
+  if (effectiveMall === "cheonyu" && elements.cheonyuProxyProfileSelect?.value) {
+    payload.proxyProfileId = elements.cheonyuProxyProfileSelect.value;
+  }
+  if (payload.collectionMode === "individual") {
+    payload.mall = effectiveMall;
+    payload.productId = elements.individualProductId.value.trim();
+    payload.collectKind = elements.individualCollectKind.value;
+    if (!/^[1-9][0-9]{0,127}$/.test(payload.productId)) throw new Error("상품 ID는 0 이외의 숫자로 시작하는 1~128자리 번호를 입력하세요.");
+    if (!["stock", "info"].includes(payload.collectKind)) throw new Error("개별 수집 항목을 선택하세요.");
+    return payload;
+  }
+  if (elements.category.value.trim()) payload.category = elements.category.value.trim();
+  setNumberIfPresent(payload, "pageStart", elements.pageStart);
+  setNumberIfPresent(payload, "pageEnd", elements.pageEnd);
 
   if (effectiveMall === "cheonyu") {
     setNumberIfPresent(payload, "proxyRotationPages", elements.proxyRotationPages);
@@ -1213,10 +1315,6 @@ function buildPayload() {
   }
 
   validateDetailPageRange(payload);
-
-  if (effectiveMall === "cheonyu" && elements.cheonyuProxyProfileSelect?.value) {
-    payload.proxyProfileId = elements.cheonyuProxyProfileSelect.value;
-  }
 
   if (!elements.openAiProfileSelect?.value) {
     throw new Error("번역에 사용할 OpenAI API 키를 선택하세요.");
@@ -1281,10 +1379,13 @@ function updateDetailPageRangeLimit() {
 }
 
 function updateCollectionModeGuide() {
+  individualView.display();
+  const isIndividual = elements.collectionMode.value === "individual";
   const isDetail = elements.collectionMode.value === "detail";
   const selectedMall =
     elements.mall.value || state.defaults?.envDefaults?.mall || "cheonyu";
   const supportsPendingDetail = selectedMall === "cheonyu";
+  const fixedProxy = isDataImpulseProfile(getProxyProfile(elements.cheonyuProxyProfileSelect.value));
 
   if (!supportsPendingDetail && elements.detailTargetMode.value !== "all") {
     elements.detailTargetMode.value = "all";
@@ -1292,10 +1393,13 @@ function updateCollectionModeGuide() {
 
   const isPendingDetail = elements.detailTargetMode.value === "pending";
 
-  elements.collectionModeHelp.textContent = isDetail
+  elements.collectionModeHelp.textContent = isIndividual
+    ? "선택한 계정으로 상품 한 건을 수집해 아카이브에 저장합니다. API 요청도 앱에서 같은 방식으로 실행됩니다."
+    : isDetail
     ? isPendingDetail
       ? "신규·상세 미수집 상품 수집은 페이지 수 제한이 없으며, 종료 페이지가 0이면 마지막 페이지까지 수집합니다."
-      : "전체 상품 상세 수집은 최대 20페이지이며, 목록 페이지별 상세 작업마다 프록시와 브라우저 컨텍스트를 교체합니다."
+      : fixedProxy ? "전체 상품 상세 수집은 최대 20페이지이며, 이 실행에서는 같은 프록시 연결을 사용합니다."
+        : "전체 상품 상세 수집은 최대 20페이지이며, 목록 페이지별 상세 작업마다 프록시와 브라우저 컨텍스트를 교체합니다."
     : selectedMall === "cheonyu"
       ? "일반 수집은 주문 가능 여부·재고와 함께 장바구니·팝업의 effectivePrice를 갱신합니다."
       : "일반 수집은 목록과 장바구니 기반 주문 가능 여부·재고 데이터를 빠르게 수집합니다.";
@@ -1304,19 +1408,21 @@ function updateCollectionModeGuide() {
   elements.detailGuide.classList.toggle("active", isDetail);
   elements.detailTargetMode.disabled = !isDetail || !supportsPendingDetail;
   elements.detailRequestDelayMs.disabled = !isDetail;
-  elements.proxyRotationPages.disabled = selectedMall !== "cheonyu";
+  elements.proxyRotationPages.disabled = isIndividual || selectedMall !== "cheonyu" || fixedProxy;
   elements.detailTargetModeHelp.textContent = !supportsPendingDetail
     ? "신규·미수집 상품 모드는 현재 천유닷컴에서만 지원합니다."
     : isPendingDetail
       ? "선택 범위 중 상세 수집 성공 이력이 없는 신규·미수집 상품만 수집하고, 이전 실패 상품도 재시도합니다. 기능 도입 후 첫 실행에는 기존 상품도 한 번 포함될 수 있습니다."
       : "선택 범위의 모든 상품 상세 정보를 다시 수집합니다.";
   updateDetailPageRangeLimit();
+  updateRunModeGuide();
 }
 
 function updateRunModeGuide() {
-  const isRepeat = elements.runMode.value === "repeat";
+  const isRepeat = elements.collectionMode.value !== "individual" && elements.runMode.value === "repeat";
 
   elements.repeatSettings.hidden = !isRepeat;
+  for (const control of elements.repeatSettings.querySelectorAll("input,select")) control.disabled = !isRepeat;
   elements.runModeHelp.textContent = isRepeat
     ? "수집이 성공하거나 실패해도 중지 전까지 다음 실행을 계속 예약합니다."
     : "1회 실행은 수집 완료 후 자동 종료됩니다.";
@@ -1403,8 +1509,11 @@ function getProgressPercent(run) {
 
   const progress = run?.progress || {};
   const summary = run?.summary || {};
+  if (run?.request?.mall === "oliveyoung") {
+    return progress.total > 0 ? Math.min(99, (progress.processed || 0) / progress.total * 100) : 0;
+  }
   const range = progress.pageRange || summary.pageRange;
-  if (run?.request?.workerAccounts?.length) {
+  if (run?.request?.workerAccounts?.length || progress.workers?.length) {
     const total = range?.pageEnd - range?.pageStart + 1;
     return total > 0 ? Math.min(99, (range.collectedPageCount || 0) / total * 100) : 0;
   }
@@ -1474,7 +1583,7 @@ function renderShippingState(shipping = {}) {
   if (!elements.shippingToggleButton) return;
 
   const enabled = shipping.enabled === true;
-  const running = shipping.running === true;
+  const running = shipping.running === true || shipping.upload?.running === true;
 
   elements.shippingToggleButton.classList.toggle(
     "enabled",
@@ -1497,23 +1606,31 @@ function renderShippingState(shipping = {}) {
       `운송정보 서버 전송 ${enabled ? "ON" : "OFF"}`;
   }
 
-  if (shipping.lastError) {
+  const lastError = shipping.upload?.lastError || shipping.lastError;
+  if (lastError) {
     elements.shippingToggleButton.title =
-      `마지막 전송 오류: ${shipping.lastError}`;
+      `운송정보 오류: ${lastError}`;
     if (elements.shippingStatusText) {
       elements.shippingStatusText.textContent = "운송 자동전송 오류";
     }
     return;
   }
 
-  if (shipping.lastSuccessAt) {
+  if (shipping.upload?.pending) {
+    elements.shippingToggleButton.title = "저장한 배송상태 아카이브가 전송 대기 중입니다.";
+    if (elements.shippingStatusText) elements.shippingStatusText.textContent = "배송상태 전송 대기";
+    return;
+  }
+
+  const deliveredAt = shipping.upload ? shipping.upload.lastSuccessAt : shipping.lastSuccessAt;
+  if (deliveredAt) {
     const successTime = new Date(
-      shipping.lastSuccessAt,
+      deliveredAt,
     ).toLocaleString("ko-KR");
 
     elements.shippingToggleButton.title =
       `마지막 성공: ${successTime} · ${Number(
-        shipping.lastRecordCount || 0,
+        shipping.upload?.lastRecordCount ?? shipping.lastRecordCount ?? 0,
       ).toLocaleString("ko-KR")}건`;
     if (elements.shippingStatusText) {
       elements.shippingStatusText.textContent = enabled
@@ -1560,9 +1677,9 @@ function renderCollectionUploadState(upload = {}) {
     ? new Date(upload.nextRetryAt).toLocaleString("ko-KR", { hour12: false })
     : "";
   elements.collectionUploadToggleButton.title = upload.lastError
-    ? `마지막 상품 전송 오류: ${upload.lastError}${retryText ? ` · 재시도: ${retryText}` : ""}`
+    ? `${upload.lastError}${retryText ? ` · 재시도 ${retryText}` : ""}`
     : enabled
-      ? "수집 정상 완료 후 전체 아카이브를 1회 전송합니다. 실패하면 60분 뒤 재시도합니다."
+      ? "수집 완료 시 통합·해당 몰 아카이브를, 환율 기록 변경 시 환율 아카이브를 전송합니다."
       : "자동 전송이 꺼져 있습니다. 완료 데이터는 보관하고 ON으로 바꾸면 전송합니다.";
 
   if (elements.collectionUploadStatusText) {
@@ -1571,12 +1688,12 @@ function renderCollectionUploadState(upload = {}) {
       : !enabled
         ? (upload.pending ? "수집정보 전송 중지 · 대기 데이터 있음" : "수집정보 자동전송 중지")
         : upload.lastError
-          ? (retryText ? `상품 전송 오류 · ${retryText} 재시도` : "상품 전송 오류 · 확인 필요")
+          ? (retryText ? `아카이브 전송 오류 · ${retryText} 재시도` : "아카이브 전송 오류 · 확인 필요")
           : upload.pending
-            ? "수집정보 전송 대기"
+            ? `${(upload.pendingTypes || ["수집정보"]).join(", ")} 전송 대기`
             : upload.lastSuccessAt
-              ? "수집정보 전송 완료 · 다음 수집 대기"
-              : "수집 완료 후 전송 대기";
+              ? "아카이브 전송 완료"
+              : "수집 완료·환율 기록 대기";
   }
 }
 
@@ -1695,6 +1812,8 @@ function scheduleRepeatRuns(applicationState) {
     const plan = state.repeatPlans.get(run.id);
 
     if (!plan) continue;
+    const soldOut = plan.basePayload.collectionKind === "changes" &&
+      (plan.basePayload.changeType || "soldOut") === "soldOut";
 
     if (getRunRepeatStopReason(run)) {
       clearRepeatPlan(run.id);
@@ -1722,7 +1841,7 @@ function scheduleRepeatRuns(applicationState) {
           "cheonyu",
       ).toLowerCase();
       plan.nextPageOrder =
-        !plan.batchPayloads &&
+        !soldOut && !plan.batchPayloads &&
         run.status === "failed" &&
         plan.consecutiveFailureCount >= 2 &&
         mall === "cheonyu"
@@ -1774,18 +1893,11 @@ function scheduleRepeatRuns(applicationState) {
 
         const nextPageOrder =
           plan.nextPageOrder === "reverse" ? "reverse" : "forward";
-        const nextRunPayload = withCollectionRetryAccounts({
+        const nextBatchPayloads = soldOut ? undefined : plan.batchPayloads?.map(prepareCollectionPayload);
+        const nextRunPayload = nextBatchPayloads?.[0] || prepareCollectionPayload({
           ...plan.basePayload,
           pageOrder: nextPageOrder,
         });
-        const nextBatchPayloads = plan.batchPayloads?.map(withCollectionRetryAccounts);
-        if (nextBatchPayloads) {
-          nextBatchPayloads.forEach(requireRegisteredAccountPayload);
-          nextBatchPayloads.forEach(requireCheonyuProxyPayload);
-        } else {
-          requireRegisteredAccountPayload(nextRunPayload);
-          requireCheonyuProxyPayload(nextRunPayload);
-        }
         const nextRun = nextBatchPayloads
           ? (await window.collectorApp.startBatch(nextBatchPayloads))[0]
           : await window.collectorApp.start(nextRunPayload);
@@ -1810,6 +1922,12 @@ function scheduleRepeatRuns(applicationState) {
 
         handleStateChanged(await window.collectorApp.getState());
       } catch (error) {
+        if (error.code === "ACCOUNT_MALL_MISMATCH") {
+          clearRepeatPlan(run.id);
+          showError("계정 분류가 변경되어 반복 수집을 중단했습니다. 이 쇼핑몰에서 사용할 계정을 선택해 다시 시작하세요.");
+          renderRunList(state.applicationState);
+          return;
+        }
         launchError = error;
         plan.launchFailureCount = Number(plan.launchFailureCount || 0) + 1;
         const retryMs = Math.min(300000, 60000 * (2 ** Math.min(plan.launchFailureCount - 1, 3)));
@@ -1864,7 +1982,6 @@ function createMetricCard(label, value) {
   return article;
 }
 
-/** 실행 한 건을 독립적인 상태 카드로 렌더링한다. */
 /** 실패해도 실제 저장이 완료된 페이지만 안내한다. 역순·누락 페이지는 범위로 묶는다. */
 function getRunCheckpointMessage(run) {
   if (!["failed", "canceled"].includes(run.status)) return "";
@@ -1874,11 +1991,16 @@ function getRunCheckpointMessage(run) {
   if (!checkpoint) return "";
   const pageStart = Number(checkpoint.pageStart);
   const pageEnd = Number(checkpoint.pageEnd);
+  const partialPage = Number(checkpoint.partialPage);
+  const missingIds = Array.isArray(checkpoint.missingProductIds) ? checkpoint.missingProductIds : [];
+  const partial = Number.isInteger(partialPage) && partialPage > 0 && missingIds.length
+    ? `${partialPage}페이지 부분 저장 · 재고 미확인 ${missingIds.length}개 (상품 번호 ${missingIds.join(", ")})`
+    : "";
   const savedPages = Array.from(new Set((checkpoint.savedPages || [])
     .map(Number).filter((page) => Number.isInteger(page) && page > 0)))
     .sort((a, b) => a - b);
   if (!Number.isInteger(pageStart) || pageStart < 1 ||
-      !Number.isInteger(pageEnd) || pageEnd < pageStart || savedPages.length < 1) return "";
+      !Number.isInteger(pageEnd) || pageEnd < pageStart || savedPages.length < 1) return partial;
 
   const cause = run.status === "canceled" ? "취소" : "실패";
   const requestedRange = `${pageStart}페이지부터 ${pageEnd}페이지까지 작업 도중 ${cause}`;
@@ -1892,7 +2014,7 @@ function getRunCheckpointMessage(run) {
     checkpoint.pageOrder !== "reverse" &&
     savedThroughPage === savedPages[savedPages.length - 1] &&
     savedPages.every((page, index) => page === pageStart + index);
-  if (isContiguousForward) {
+  if (isContiguousForward && !partial) {
     return `${requestedRange}로 ${savedThroughPage}페이지까지 저장되었습니다.${phaseNotice}`;
   }
 
@@ -1903,6 +2025,7 @@ function getRunCheckpointMessage(run) {
     else ranges.push([page, page]);
   }
   const savedRange = ranges.map(([start, end]) => start === end ? String(start) : `${start}~${end}`).join(", ");
+  if (partial) return `저장 완료 ${savedRange}페이지 · ${partial}`;
   const label = checkpoint.phase === "detail" ? "상세 페이지" : "페이지";
   return `${requestedRange}했습니다. 저장된 ${label}: ${savedRange}페이지.${phaseNotice}`;
 }
@@ -1927,6 +2050,7 @@ function createOptionReviewList(items, isOpen) {
   details.open = isOpen;
 
   const heading = document.createElement("summary");
+  heading.dataset.runControl = "option-review";
   heading.textContent = `보류한 옵션 상품 ${displayNumber(items.length)}개`;
   const list = document.createElement("ul");
   list.className = "run-option-review-list";
@@ -2005,9 +2129,17 @@ function createOptionReviewList(items, isOpen) {
   return details;
 }
 
-function createRunCard(run, optionReviewOpen = true) {
+function createRunCard(run, { optionReviewOpen = true, retryHistoryOpen = false, individualResultOpen = false } = {}) {
   const summary = run.summary || {};
+  const progress = run.progress || {};
+  const isOliveYoung = run.request?.mall === "oliveyoung";
+  const isIndividual = run.request?.collectionMode === "individual";
+  const isCheonyuLifecycle = run.request?.mall === "cheonyu" && run.request.collectionKind;
   const workerAccounts = run.request?.workerAccounts || [];
+  const workers = progress.workers || [];
+  const workerEntries = workerAccounts.length
+    ? workerAccounts.map((label, index) => ({ label, worker: workers.find(item => item.index === index) }))
+    : workers.map(worker => ({ label: `탭 ${displayNumber(worker.index + 1)}`, worker }));
   const optionReviewItems = Array.isArray(summary.optionReviewItems) ? summary.optionReviewItems : [];
   const optionReviewCount = run.status === "completed" && run.request?.collectionKind === "newProducts"
     ? Math.max(Number(summary.optionReviewCount) || 0, optionReviewItems.length)
@@ -2015,6 +2147,8 @@ function createRunCard(run, optionReviewOpen = true) {
   const card = document.createElement("article");
   card.className = "run-card";
   card.dataset.runId = run.id;
+  if (isCheonyuLifecycle) card.classList.add("cheonyu-lifecycle-run");
+  card.tabIndex = -1;
 
   const header = document.createElement("div");
   header.className = "status-header";
@@ -2031,7 +2165,7 @@ function createRunCard(run, optionReviewOpen = true) {
       : run.request?.mall === "ccdome"
         ? "과자생각"
         : run.request?.mall || "쇼핑몰";
-  const modeLabel =
+  const modeLabel = isIndividual ? `개별 수집 · ${run.request.collectKind === "stock" ? "재고" : "정보"} · 상품 ${run.request.productId}` :
     ({ initial: "최초 등록", longTerm: "장기 갱신", shortTerm: "단기 갱신", inventory: `재고 파악 · ${({ attention: "주목받는 베스트", stationery: "문구점 베스트", snack: "과자 베스트", popular: "인기상품" })[run.request?.inventoryBest] || "베스트"}`, newProducts: "새 제품 수집", changes: `상품 변동 확인 · ${({ soldOut: "품절", restock30: "재입고 30일", restock90: "재입고 90일" })[run.request?.changeType] || "품절"}`, restock: "상품 변동 확인" })[run.request?.collectionKind] || (run.request?.collectionMode === "detail"
       ? `상세 수집 (${run.request?.detailTargetMode === "pending" ? "신규·미수집" : "전체"})`
       : "일반 수집");
@@ -2039,8 +2173,10 @@ function createRunCard(run, optionReviewOpen = true) {
   const limit = run.request?.inventoryProductLimit;
   const rankScope = Number.isSafeInteger(offset) && Number.isSafeInteger(limit)
     ? ` · ${displayNumber(offset + 1)}~${displayNumber(offset + limit)}위` : "";
-  title.textContent =
-    `${mallLabel} · ${modeLabel} · ` +
+  title.textContent = isOliveYoung
+    ? `올리브영 · 랭킹 수집 · 상위 ${displayNumber(run.request.limit)}개`
+    : `${mallLabel} · ${modeLabel} · ` +
+    (isIndividual && run.request.source === "api" ? "API 요청 · " : "") +
     (workerAccounts.length ? `${displayNumber(workerAccounts.length)}개 계정` : run.request?.accountName || "등록 계정") +
     (run.request?.collectionKind === "newProducts" ? ` · ${run.request.newProductScope === "productIds" ? "상품 번호로 선택" : "신규 출시(2달)"}` : "") +
     rankScope +
@@ -2065,30 +2201,44 @@ function createRunCard(run, optionReviewOpen = true) {
   progressBar.max = 100;
   progressBar.value = getProgressPercent(run);
   progressBar.setAttribute("aria-label", `${title.textContent} 진행률`);
+  progressBar.hidden = Boolean(isCheonyuLifecycle && ["failed", "canceled"].includes(run.status));
 
   const message = document.createElement("p");
   message.className = "status-message";
-  message.textContent =
-    run.progress?.message ||
-    (run.status === "completed"
-      ? "수집이 완료되었습니다."
-      : "수집을 준비하고 있습니다.");
+  message.textContent = run.progress?.message ||
+    ({ completed: "수집이 완료되었습니다.", canceled: "수집을 취소했습니다.", canceling: "수집을 취소하는 중입니다.",
+      failed: "수집에 실패했습니다." }[run.status] || "수집을 준비하고 있습니다.");
 
   if (optionReviewCount > 0) {
     message.textContent = `수집 결과를 저장했습니다. 옵션 확인이 필요한 상품 ${displayNumber(optionReviewCount)}개는 등록을 보류했습니다.`;
   }
-  card.append(header, progressBar, message);
-  if (workerAccounts.length) {
+  card.append(header, progressBar);
+  if (run.status !== "failed" || !run.error) card.append(message);
+
+  if (run.error) {
+    const error = document.createElement("p");
+    error.className = "error-message";
+    error.textContent = `실패 원인 · ${run.error}`;
+    card.append(error);
+  }
+
+  const checkpointMessage = getRunCheckpointMessage(run);
+  if (checkpointMessage) {
+    const checkpoint = document.createElement("p");
+    checkpoint.className = "run-checkpoint";
+    checkpoint.textContent = checkpointMessage;
+    card.append(checkpoint);
+  }
+  if (workerEntries.length) {
     const list = document.createElement("ul");
     list.className = "run-workers";
-    list.setAttribute("aria-label", "계정별 페이지 진행 상황");
-    workerAccounts.forEach((account, index) => {
-      const worker = run.progress?.workers?.find(item => item.index === index);
+    list.setAttribute("aria-label", workerAccounts.length ? "계정별 페이지 진행 상황" : "탭별 페이지 진행 상황");
+    workerEntries.forEach(({ label, worker }) => {
       const item = document.createElement("li");
       const start = worker?.pageStart;
       const end = worker?.pageEnd;
       const page = worker?.currentPage;
-      const parts = [account];
+      const parts = [label];
       if (start && end) {
         const range = start === end ? displayNumber(start) : `${displayNumber(start)}~${displayNumber(end)}`;
         parts.push(`${range}페이지 배정`);
@@ -2106,8 +2256,10 @@ function createRunCard(run, optionReviewOpen = true) {
   }
   if (run.retryHistory?.length) {
     const history = document.createElement("details");
-    history.className = "warning-message";
+    history.className = "run-retry-history";
+    history.open = retryHistoryOpen;
     const heading = document.createElement("summary");
+    heading.dataset.runControl = "retry-history";
     heading.textContent = `계정 재시도 이력 · 실패 ${run.retryHistory.length}회`;
     history.append(heading);
     for (const attempt of run.retryHistory) {
@@ -2122,12 +2274,27 @@ function createRunCard(run, optionReviewOpen = true) {
     card.append(createOptionReviewList(optionReviewItems, optionReviewOpen));
   }
 
-  const checkpointMessage = getRunCheckpointMessage(run);
-  if (checkpointMessage) {
-    const checkpoint = document.createElement("p");
-    checkpoint.className = "warning-message";
-    checkpoint.textContent = checkpointMessage;
-    card.append(checkpoint);
+  const imageVerification = summary.imageVerification;
+  const imagePendingCount = Number(summary.imagePendingCount) || 0;
+  const imageReviewCount = Number(summary.imageReviewCount) || 0;
+  if (imageVerification || imageReviewCount) {
+    const notice = document.createElement("p");
+    const pendingFields = imageVerification?.pendingFields?.length || 0;
+    notice.className = pendingFields || imagePendingCount || summary.imageReviewSaveError
+      ? "warning-message" : "status-message";
+    if (summary.imageReviewSaveError) notice.textContent = "이미지 점검 기록을 파일로 저장하지 못했습니다.";
+    else if (imageVerification) {
+      const checked = imageVerification.checkedUrlCount;
+      const issueCount = imageVerification.issues.length;
+      notice.textContent = checked
+        ? `이미지 URL ${displayNumber(checked)}개 확인 · 점검 이력 ${displayNumber(issueCount)}건` +
+          (pendingFields ? " · 확인하지 못한 항목은 기존 이미지 목록을 사용합니다." : "")
+        : "확인할 이미지 URL을 수집하지 못했습니다.";
+    } else {
+      notice.textContent = `이미지 점검 이력 ${displayNumber(imageReviewCount)}개 상품` +
+        (imagePendingCount ? ` · 다시 확인할 상품 ${displayNumber(imagePendingCount)}개 저장 보류` : "");
+    }
+    card.append(notice);
   }
 
   if (["failed", "canceled"].includes(run.status) && (run.diagnosticLogPath || run.diagnosticLogError)) {
@@ -2136,13 +2303,6 @@ function createRunCard(run, optionReviewOpen = true) {
     diagnostic.textContent = run.diagnosticLogError ||
       `진단 기록 경로: ${run.diagnosticLogPath} (설정 폴더에서 확인)`;
     card.append(diagnostic);
-  }
-
-  if (run.error) {
-    const error = document.createElement("p");
-    error.className = "error-message";
-    error.textContent = run.error;
-    card.append(error);
   }
 
   const repeatStopReason = getRunRepeatStopReason(run);
@@ -2184,60 +2344,84 @@ function createRunCard(run, optionReviewOpen = true) {
 
   const metrics = document.createElement("div");
   metrics.className = "metrics-grid";
-  const progress = run.progress || {};
   const isInventory = run.request?.collectionKind === "inventory";
+  const isChange = run.request?.collectionKind === "changes";
+  const isNewProducts = run.request?.collectionKind === "newProducts";
+  const stockOnly = isInventory || isChange;
   const byProductId = run.request?.newProductScope === "productIds";
   const pageRange = progress.pageRange || summary.pageRange;
   const totalPages = pageRange?.pageEnd - pageRange?.pageStart + 1;
 
-  metrics.append(
-    byProductId
+  if (isIndividual) {
+    const product = summary.product;
+    if (product) {
+      metrics.append(createMetricCard("상품명", product.nameKo || "미확인"),
+        createMetricCard("재고 수량", product.stockQuantity == null ? "미확인" : displayNumber(product.stockQuantity)),
+        createMetricCard("판매 상태", ({ ON_SALE: "판매 중", SOLD_OUT: "품절", HIDDEN: "숨김" })[product.saleStatus] || "미확인"));
+      const details = document.createElement("details");
+      details.className = "individual-result-details";
+      details.open = individualResultOpen;
+      const heading = document.createElement("summary");
+      heading.dataset.runControl = "individual-result";
+      heading.textContent = "수집 결과 JSON";
+      const result = document.createElement("pre");
+      result.className = "individual-result";
+      result.textContent = JSON.stringify(product, null, 2);
+      details.append(heading, result);
+      card.append(details);
+    }
+  } else if (isOliveYoung) {
+    const browserLabel = {
+      headed: "표시 · 이미지 로드",
+      "headed-no-images": "표시 · 이미지 차단",
+      headless: "숨김 · 이미지 차단",
+    }[run.request.browserMode];
+    metrics.append(
+      createMetricCard("상품 진행", `${displayNumber(progress.processed ?? 0)} / ${displayNumber(summary.total ?? progress.total ?? run.request.limit)}`),
+      createMetricCard("저장한 상품", displayNumber(summary.collected ?? progress.collected ?? 0)),
+      createMetricCard("수집 실패", displayNumber(summary.failed ?? ((progress.processed ?? 0) - (progress.collected ?? 0)))),
+      createMetricCard("브라우저 재시도", displayNumber(progress.retryCount ?? 0)),
+      createMetricCard("상품 간 대기", formatElapsed(run.request.requestDelayMs)),
+    );
+    if (run.request.proxyProfileName) metrics.append(createMetricCard("수집 프록시", run.request.proxyProfileName));
+    if (browserLabel) metrics.append(createMetricCard("수집 브라우저", browserLabel));
+  } else if (isNewProducts) {
+    metrics.append(byProductId
       ? createMetricCard("상품번호 확인", `${displayNumber(pageRange?.collectedPageCount ?? 0)} / ${displayNumber(run.request.newProductIds?.length ?? 0)}개`)
-      : workerAccounts.length
+      : createMetricCard("수집 페이지", formatPageRange(progress, summary)));
+    metrics.append(
+      createMetricCard("확인한 상품", displayNumber(summary.collectedProductCount ?? progress.collectedProductCount)),
+      createMetricCard("상세 수집 대상", displayNumber(summary.targetProductCount ?? progress.detailTargetCount)),
+      createMetricCard("상세 수집 진행", formatDetailProgress(progress, summary)),
+    );
+    if (summary.resumedTranslationCount > 0) {
+      metrics.append(createMetricCard("저장 원문 번역 완료", displayNumber(summary.resumedTranslationCount)));
+    }
+    if (summary.deferredTranslationCount > 0) {
+      metrics.append(createMetricCard("원문 변경으로 번역 보류", displayNumber(summary.deferredTranslationCount)));
+    }
+  } else {
+    metrics.append(workerEntries.length
       ? createMetricCard("전체 완료 페이지", `${displayNumber(pageRange?.collectedPageCount ?? 0)} / ${displayNumber(totalPages >= 0 ? totalPages : null)}`)
-      : createMetricCard("수집 페이지", formatPageRange(progress, summary)),
-    createMetricCard(
-      "전체 상품 감지 수",
-      displayNumber(
-        summary.detectedTotalProductCount ??
-        progress.detectedTotalProductCount,
-      ),
-    ),
-    createMetricCard(
-      "수집할 상품 개수",
-      displayNumber(
-        summary.collectedProductCount ??
-        progress.collectedProductCount,
-      ),
-    ),
-    createMetricCard(
-      isInventory ? "수집 가능한 상품 수" : "수집 가능한 상품 수(일반)",
-      displayNumber(
-        summary.targetProductCount ??
-        progress.targetProductCount,
-      ),
-    ),
-    createMetricCard(
-      "상세 수집 진행 수",
-      formatDetailProgress(progress, summary),
-    ),
-    createMetricCard(
-      isInventory ? "수집한 재고 행 수(옵션 포함)" : "수집한 상품 수(품절 제외, 옵션 포함)",
-      displayNumber(
-        summary.inventoryRowCount ?? progress.inventoryRowCount ??
-        summary.productSummaryCount ?? progress.productSummaryCount,
-      ),
-    ),
-    createMetricCard(
-      "품절 상품 수",
-      displayNumber(
-        summary.soldOutProductCount ??
-        progress.soldOutProductCount,
-      ),
-    ),
-  );
+      : createMetricCard("수집 페이지", formatPageRange(progress, summary)));
+    const detected = summary.detectedTotalProductCount ?? progress.detectedTotalProductCount;
+    if (!stockOnly || detected != null) metrics.append(createMetricCard("전체 상품 감지 수", displayNumber(detected)));
+    metrics.append(createMetricCard(stockOnly ? "목록에서 확인한 상품" : "수집할 상품 개수",
+      displayNumber(summary.collectedProductCount ?? progress.collectedProductCount)));
+    const soldOutOnly = isChange && run.request.changeType === "soldOut";
+    if (!soldOutOnly) {
+      const targetLabel = isInventory ? "수집 가능한 상품 수" : isChange ? "재입고 대상 상품" : "수집 가능한 상품 수(일반)";
+      metrics.append(createMetricCard(targetLabel, displayNumber(summary.targetProductCount ?? progress.targetProductCount)));
+      if (!stockOnly) metrics.append(createMetricCard("상세 수집 진행 수", formatDetailProgress(progress, summary)));
+      metrics.append(createMetricCard(stockOnly ? "수집한 재고 행 수(옵션 포함)" : "수집한 상품 수(품절 제외, 옵션 포함)",
+        displayNumber(summary.inventoryRowCount ?? progress.inventoryRowCount ?? summary.productSummaryCount ?? progress.productSummaryCount)));
+    }
+    if (!isChange || soldOutOnly) {
+      metrics.append(createMetricCard("품절 상품 수", displayNumber(summary.soldOutProductCount ?? progress.soldOutProductCount)));
+    }
+  }
 
-  if (run.request?.mall === "cheonyu") {
+  if (run.request?.mall === "cheonyu" && !isIndividual && !stockOnly && !isNewProducts) {
     metrics.append(
       createMetricCard(
         "장바구니 재고 수집 제외 상품 수",
@@ -2259,14 +2443,16 @@ function createRunCard(run, optionReviewOpen = true) {
     metrics.append(createMetricCard("재고 여유로 제외한 상품 수", displayNumber(surplusExcluded ?? 0)));
   }
 
-  if (run.request?.collectionKind === "newProducts" && (summary.optionTargetCount || progress.optionPendingCount)) {
+  if (isNewProducts && (summary.optionTargetCount || progress.optionPendingCount)) {
     metrics.append(
       createMetricCard("확인한 옵션 바코드", displayNumber(summary.optionBarcodeCount ?? 0)),
       createMetricCard("보류한 옵션 상품", displayNumber(summary.optionPendingCount ?? progress.optionPendingCount ?? 0)),
     );
   }
 
-  metrics.append(createMetricCard("소요 시간", getRunElapsedText(run)));
+  const elapsed = createMetricCard("소요 시간", getRunElapsedText(run));
+  if (RUNNING_STATUSES.has(run.status) && run.startedAtMs) elapsed.dataset.startedAtMs = run.startedAtMs;
+  metrics.append(elapsed);
 
   card.append(metrics);
 
@@ -2277,7 +2463,9 @@ function createRunCard(run, optionReviewOpen = true) {
     const cancelButton = document.createElement("button");
     cancelButton.type = "button";
     cancelButton.className = "danger-button";
-    cancelButton.textContent = "이 실행 취소";
+    cancelButton.dataset.runControl = "cancel";
+    cancelButton.disabled = run.status === "canceling";
+    cancelButton.textContent = cancelButton.disabled ? "취소 중" : "이 실행 취소";
     cancelButton.addEventListener("click", () => cancelRun(run.id));
     actions.append(cancelButton);
   }
@@ -2288,6 +2476,7 @@ function createRunCard(run, optionReviewOpen = true) {
     const stopRepeatButton = document.createElement("button");
     stopRepeatButton.type = "button";
     stopRepeatButton.className = "secondary-button";
+    stopRepeatButton.dataset.runControl = "stop-repeat";
     stopRepeatButton.textContent = "반복 예약 중지";
     stopRepeatButton.addEventListener("click", () => {
       clearRepeatPlan(run.id);
@@ -2310,6 +2499,7 @@ function createRunCard(run, optionReviewOpen = true) {
     const deleteButton = document.createElement("button");
     deleteButton.type = "button";
     deleteButton.className = "danger-button run-delete-button";
+    deleteButton.dataset.runControl = "delete";
     deleteButton.textContent = "목록에서 삭제";
     deleteButton.addEventListener("click", () =>
       deleteRunFromList(run.id),
@@ -2321,6 +2511,7 @@ function createRunCard(run, optionReviewOpen = true) {
     const openButton = document.createElement("button");
     openButton.type = "button";
     openButton.className = "secondary-button";
+    openButton.dataset.runControl = "open-folder";
     openButton.textContent = "결과 폴더 열기";
     openButton.addEventListener("click", () =>
       openResultDirectory(run.id),
@@ -2334,6 +2525,7 @@ function createRunCard(run, optionReviewOpen = true) {
     const saveButton = document.createElement("button");
     saveButton.type = "button";
     saveButton.className = "secondary-button";
+    saveButton.dataset.runControl = `save-${fileType}`;
     saveButton.textContent = `${file.label} 저장`;
     saveButton.addEventListener("click", () =>
       saveResultFile(fileType, run.id),
@@ -2360,8 +2552,10 @@ function renderRunList(applicationState) {
   elements.activeRunCount.textContent =
     `실행 중 ${activeCount}건 · 전체 ${runs.length}건`;
 
-  const reviewStates = new Map(Array.from(elements.runList.querySelectorAll(".run-option-review"),
-    review => [review.closest(".run-card").dataset.runId, review.open]));
+  const previousCards = new Map(Array.from(elements.runList.querySelectorAll(".run-card"),
+    card => [card.dataset.runId, card]));
+  const focusedRun = document.activeElement?.closest(".run-card");
+  const focusedControl = document.activeElement?.dataset.runControl;
   elements.runList.replaceChildren();
 
   if (runs.length < 1) {
@@ -2371,17 +2565,28 @@ function renderRunList(applicationState) {
     elements.runList.append(empty);
   } else {
     for (const run of runs) {
-      elements.runList.append(createRunCard(run, reviewStates.get(run.id)));
+      const previous = previousCards.get(run.id);
+      const card = createRunCard(run, {
+        optionReviewOpen: previous?.querySelector(".run-option-review")?.open,
+        retryHistoryOpen: previous?.querySelector(".run-retry-history")?.open,
+        individualResultOpen: previous?.querySelector(".individual-result-details")?.open,
+      });
+      elements.runList.append(card);
+      if (focusedRun?.dataset.runId === run.id) {
+        const target = Array.from(card.querySelectorAll("[data-run-control]"))
+          .find(control => control.dataset.runControl === focusedControl && !control.disabled);
+        (target || card).focus({ preventScroll: true });
+      }
     }
   }
 
   const latestCompletedRun =
     runs.find(
       (run) =>
-        run.id === applicationState?.latestCompletedRunId &&
+        run.id === applicationState?.latestCompletedRunId && run.request?.collectionMode !== "individual" &&
         run.status === "completed",
     ) ||
-    runs.find((run) => run.status === "completed") ||
+    runs.find((run) => run.status === "completed" && run.request?.collectionMode !== "individual") ||
     null;
 
   updateResultFiles(
@@ -2406,6 +2611,7 @@ function handleStateChanged(applicationState) {
   renderRunList(state.applicationState);
   renderShippingState(state.applicationState.shipping);
   renderCollectionUploadState(state.applicationState.productUpload);
+  individualView.setWorker(state.applicationState.archiveWorker);
 }
 
 /** 실행 중 카드의 시간을 계속 갱신한다. */
@@ -2415,12 +2621,9 @@ function startElapsedTicker() {
   }
 
   state.elapsedTimer = window.setInterval(() => {
-    if (
-      state.applicationState?.runs?.some((run) =>
-        RUNNING_STATUSES.has(run.status),
-      )
-    ) {
-      renderRunList(state.applicationState);
+    const now = Date.now();
+    for (const metric of elements.runList.querySelectorAll("[data-started-at-ms]")) {
+      metric.querySelector("strong").textContent = formatElapsed(now - Number(metric.dataset.startedAtMs));
     }
   }, 500);
 }
@@ -2442,9 +2645,16 @@ async function loadDefaults() {
   elements.appBadge.classList.add("connected");
 
   elements.proxyRotationPages.placeholder = String(defaults.envDefaults?.proxyRotationPages || 10);
+  if (defaults.cheonyuRequestLimits && defaults.cheonyuRequestLimitBounds) {
+    const { maxConcurrent, minStartIntervalMs } = defaults.cheonyuRequestLimitBounds;
+    elements.cheonyuListConcurrency.min = maxConcurrent.min;
+    elements.cheonyuListConcurrency.max = maxConcurrent.max;
+    elements.cheonyuListStartIntervalMs.min = minStartIntervalMs.min;
+    elements.cheonyuListStartIntervalMs.max = minStartIntervalMs.max;
+    renderCheonyuRequestLimits(defaults.cheonyuRequestLimits);
+  }
 
   updateMallHelp();
-  updateAccountHelp();
 }
 
 /** 이후 실행에 적용할 결과 기본 폴더를 변경한다. */
@@ -2479,6 +2689,7 @@ async function handleSubmit(event) {
   try {
     payload = buildPayload();
     await startCollectionPayload(payload);
+    if (payload.collectionMode === "individual") switchView("runs");
 
   } catch (error) {
     showError(error.message);
@@ -2503,10 +2714,9 @@ function registerCollectionRepeatPlan(run, payload, batchPayloads) {
 
 function withCollectionRetryAccounts(payload) {
   const mall = payload.mall || state.defaults?.envDefaults?.mall || "cheonyu";
-  return { ...payload, retryAccounts: state.accounts
-    .filter(account => !account.mall || account.mall === mall)
+  return { ...payload, retryAccounts: getAccountsForMall(mall)
     .map(account => ({ mall, accountId: account.loginId, accountPw: account.password,
-      accountName: account.name, localCredentialId: account.id })) };
+      accountName: account.name, localCredentialId: account.id, accountMall: account.mall || "" })) };
 }
 
 function requireRegisteredAccountPayload(payload) {
@@ -2515,6 +2725,13 @@ function requireRegisteredAccountPayload(payload) {
       account.loginId !== payload.accountId || account.password !== payload.accountPw) {
     throw new Error("계정을 한 개 이상 등록하고 수집에 사용할 등록 계정을 선택하세요.");
   }
+  const mall = payload.mall || state.defaults?.envDefaults?.mall || "cheonyu";
+  if (account.mall && account.mall !== mall) {
+    const error = new Error("이 쇼핑몰에서 사용할 수 있는 계정을 선택하세요.");
+    error.code = "ACCOUNT_MALL_MISMATCH";
+    throw error;
+  }
+  return account;
 }
 
 function requireCheonyuProxyPayload(payload) {
@@ -2524,34 +2741,43 @@ function requireCheonyuProxyPayload(payload) {
   }
 }
 
+function prepareCollectionPayload(payload) {
+  const mall = payload.mall || state.defaults?.envDefaults?.mall || "cheonyu";
+  const soldOut = mall === "cheonyu" && payload.collectionKind === "changes" &&
+    (payload.changeType || "soldOut") === "soldOut";
+  const account = soldOut ? null : requireRegisteredAccountPayload(payload);
+  requireCheonyuProxyPayload(payload);
+  if (soldOut) {
+    const { accountId, accountPw, accountMall, accountName, localCredentialId, retryAccounts, ...publicPayload } = payload;
+    return publicPayload;
+  }
+  if (payload.collectionMode === "individual") return { ...payload, accountMall: account.mall || "" };
+  return withCollectionRetryAccounts({ ...payload, accountMall: account.mall || "" });
+}
+
 async function startCollectionPayload(payload) {
-    requireRegisteredAccountPayload(payload);
-    requireCheonyuProxyPayload(payload);
-    payload = withCollectionRetryAccounts(payload);
+    payload = prepareCollectionPayload(payload);
     const run = await window.collectorApp.start(payload);
     registerCollectionRepeatPlan(run, payload);
 
     handleStateChanged(await window.collectorApp.getState());
 
-    showSuccess(
-      `${({ initial: "최초 등록", longTerm: "장기 갱신", shortTerm: "단기 갱신", inventory: "재고 파악", newProducts: "새 제품 수집", changes: "상품 변동 확인", restock: "상품 변동 확인" })[payload.collectionKind] || (payload.collectionMode === "detail" ? "상세 수집" : "일반 수집")} 실행을 추가했습니다.`,
-    );
+    const label = payload.collectionMode === "individual" ? `상품 ${payload.productId} 개별 ${payload.collectKind === "stock" ? "재고" : "정보"} 수집`
+      : ({ initial: "최초 등록", longTerm: "장기 갱신", shortTerm: "단기 갱신", inventory: "재고 파악", newProducts: "새 제품 수집", changes: "상품 변동 확인", restock: "상품 변동 확인" })[payload.collectionKind] || (payload.collectionMode === "detail" ? "상세 수집" : "일반 수집");
+    showSuccess(`${label} 실행을 추가했습니다.`);
     return run;
 }
 
 async function startCollectionBatch(payloads) {
   if (!Array.isArray(payloads) || !payloads.length) throw new Error("실행할 수집 요청이 없습니다.");
-  payloads.forEach(requireRegisteredAccountPayload);
-  payloads.forEach(requireCheonyuProxyPayload);
+  payloads = payloads.map(prepareCollectionPayload);
   if (payloads[0].collectionKind === "changes") {
-    payloads = payloads.map(withCollectionRetryAccounts);
     const [run] = await window.collectorApp.startBatch(payloads);
     registerCollectionRepeatPlan(run, payloads[0], payloads);
     handleStateChanged(await window.collectorApp.getState());
     showSuccess(`${displayNumber(payloads.length)}개 계정으로 상품 변동 확인을 시작했습니다.`);
     return;
   }
-  payloads = payloads.map(withCollectionRetryAccounts);
   const runs = await window.collectorApp.startBatch(payloads);
   runs.forEach((run, index) => registerCollectionRepeatPlan(run, payloads[index]));
   handleStateChanged(await window.collectorApp.getState());
@@ -2614,18 +2840,18 @@ async function deleteRunFromList(runId) {
 }
 
 /** 로컬 계정 식별자로 등록 계정을 찾는다. */
-function getAccountByLocalId(accountId) {
-  return state.accounts.find((account) => account.id === accountId) || null;
+function getAccountByLocalId(accountId, mall) {
+  return getAccountsForMall(mall).find(account => account.id === accountId) || null;
 }
 
 /** 선택된 사이트별 로그인 계정으로 장바구니 요청 payload를 만든다. */
 function buildCartBatchPayload() {
   const accounts = {};
   const cheonyuAccount = getAccountByLocalId(
-    elements.cartCheonyuAccountSelect.value,
+    elements.cartCheonyuAccountSelect.value, "cheonyu",
   );
   const ccdomeAccount = getAccountByLocalId(
-    elements.cartCcdomeAccountSelect.value,
+    elements.cartCcdomeAccountSelect.value, "ccdome",
   );
 
   if (cheonyuAccount) {
@@ -2634,6 +2860,7 @@ function buildCartBatchPayload() {
       accountPw: cheonyuAccount.password,
       accountName: cheonyuAccount.name,
       localCredentialId: cheonyuAccount.id,
+      accountMall: cheonyuAccount.mall || "",
     };
   }
 
@@ -2643,6 +2870,7 @@ function buildCartBatchPayload() {
       accountPw: ccdomeAccount.password,
       accountName: ccdomeAccount.name,
       localCredentialId: ccdomeAccount.id,
+      accountMall: ccdomeAccount.mall || "",
     };
   }
 
@@ -2838,6 +3066,33 @@ async function saveUploadApiSettings(event) {
   }
 }
 
+function renderCheonyuRequestLimits({ maxConcurrent, minStartIntervalMs }) {
+  elements.cheonyuListConcurrency.value = maxConcurrent;
+  elements.cheonyuListStartIntervalMs.value = minStartIntervalMs;
+}
+
+async function saveCheonyuRequestLimits(event) {
+  event.preventDefault();
+  const button = elements.saveCheonyuRequestLimitsButton;
+  if (button.disabled) return;
+  const status = elements.cheonyuRequestLimitsStatus;
+  button.disabled = true;
+  status.textContent = "저장 중…";
+
+  try {
+    const limits = await window.collectorApp.saveCheonyuRequestLimits({
+      maxConcurrent: elements.cheonyuListConcurrency.valueAsNumber,
+      minStartIntervalMs: elements.cheonyuListStartIntervalMs.valueAsNumber,
+    });
+    renderCheonyuRequestLimits(limits);
+    status.textContent = "천유 목록 조회 한도를 저장했습니다.";
+  } catch (error) {
+    status.textContent = error.message;
+  } finally {
+    button.disabled = false;
+  }
+}
+
 /** Electron preload API 존재 여부를 확인하고 화면을 초기화한다. */
 async function initialize() {
   if (!window.collectorApp) {
@@ -2851,8 +3106,8 @@ async function initialize() {
   await loadUploadApiSettings();
   await collectionUploadLogView.load(1);
   loadAccounts();
+  individualView.initialize();
   updateCollectionModeGuide();
-  updateRunModeGuide();
 
   const currentState = await window.collectorApp.getState();
   handleStateChanged(currentState);
@@ -2861,15 +3116,23 @@ async function initialize() {
 
 elements.form.addEventListener("submit", handleSubmit);
 elements.mall.addEventListener("change", () => {
+  renderAccountSelect();
+  individualView.restoreAccount();
+  updateAccountHelp();
   updateMallHelp();
   updateCollectionModeGuide();
 });
-elements.accountSelect.addEventListener("change", updateAccountHelp);
+elements.accountSelect.addEventListener("change", () => {
+  updateAccountHelp();
+  individualView.rememberAccount();
+});
 elements.openAccountManagerButton.addEventListener("click", openAccountManager);
 elements.closeAccountManagerButton.addEventListener("click", closeAccountManager);
 elements.cancelAccountManagerButton.addEventListener("click", closeAccountManager);
 elements.registerAccountButton.addEventListener("click", registerAccount);
-document.querySelector("#runTestAccountSignupButton").addEventListener("click", createCheonyuAccount);
+for (const button of elements.cheonyuSignupButtons) {
+  button.addEventListener("click", createCheonyuAccount);
+}
 elements.openProxyManagerButton.addEventListener("click", openProxyManager);
 elements.closeProxyManagerButton.addEventListener("click", closeProxyManager);
 elements.saveProxyProfileButton.addEventListener("click", saveProxyProfile);
@@ -2879,22 +3142,29 @@ elements.closeOpenAiManagerButton.addEventListener("click", closeOpenAiManager);
 elements.cancelOpenAiManagerButton.addEventListener("click", closeOpenAiManager);
 elements.saveOpenAiProfileButton.addEventListener("click", saveOpenAiProfile);
 elements.uploadApiSettingsForm.addEventListener("submit", saveUploadApiSettings);
+elements.cheonyuRequestLimitsForm.addEventListener("submit", saveCheonyuRequestLimits);
 elements.sendTestNotificationButton.addEventListener("click", sendTestNotification);
 collectionUploadLogView.bindEvents();
 connectionTestView.bindEvents();
 brandCollectionView.bindEvents();
 optionBarcodeView.bindEvents();
 
-elements.collectionMode.addEventListener("change", updateCollectionModeGuide);
+elements.collectionMode.addEventListener("change", () => {
+  individualView.restoreAccount();
+  updateAccountHelp();
+  updateCollectionModeGuide();
+});
 elements.detailTargetMode.addEventListener("change", updateCollectionModeGuide);
 elements.pageStart.addEventListener("input", updateDetailPageRangeLimit);
 elements.runMode.addEventListener("change", updateRunModeGuide);
 elements.repeatScheduleType.addEventListener("change", updateRepeatScheduleGuide);
 elements.cheonyuProxyProfileSelect.addEventListener("change", (event) => {
   syncProxyProfileSelection(event.currentTarget);
+  updateCollectionModeGuide();
 });
 elements.cartCheonyuProxyProfileSelect.addEventListener("change", (event) => {
   syncProxyProfileSelection(event.currentTarget);
+  updateCollectionModeGuide();
 });
 elements.openAiProfileSelect.addEventListener("change", (event) => {
   renderOpenAiProfileSelect(event.currentTarget.value);
@@ -2957,6 +3227,7 @@ function switchView(viewName) {
     dashboard: "collectionView",
     "new-collection": "collectionView",
     "lifecycle-collection": "lifecycleCollectionView",
+    "oliveyoung-collection": "oliveYoungCollectionView",
     runs: "runsView",
     cart: "cartView",
     results: "downloadView",
@@ -2991,6 +3262,8 @@ function switchView(viewName) {
   }
   if (viewName === "lifecycle-collection") {
     lifecycleCollectionView.refresh();
+  }
+  if (viewName === "lifecycle-collection" || viewName === "oliveyoung-collection") {
     document.querySelector(".content-wrapper").scrollTop = 0;
   }
 }
@@ -3011,121 +3284,60 @@ initialize().catch((error) => {
 
 
 
-/** 1. 자동생성 저장 키 및 시간 설정 */
-const AUTO_SIGNUP_STORAGE_KEY =
-  "mall-collector-cheonyu-auto-signup-v2";
+const AUTO_SIGNUP_STORAGE_KEY = "mall-collector-cheonyu-auto-signup-v2";
+const AUTO_SIGNUP_PLAN_VERSION = 4;
+const AUTO_SIGNUP_MINUTES = 60 * 1000;
+const AUTO_SIGNUP_DAY_MS = 24 * 60 * AUTO_SIGNUP_MINUTES;
+const AUTO_SIGNUP_WEEK_MS = 7 * AUTO_SIGNUP_DAY_MS;
+const AUTO_SIGNUP_KST_OFFSET_MS = 9 * 60 * AUTO_SIGNUP_MINUTES;
 
-const AUTO_SIGNUP_MIN_MS = 2 * 60 * 1000;
-const AUTO_SIGNUP_MAX_MS = 2 * 60 * 60 * 1000;
-const AUTO_SIGNUP_DAY_MS = 24 * 60 * 60 * 1000;
-const AUTO_SIGNUP_KST_OFFSET_MS = 9 * 60 * 60 * 1000;
-
-
-/** 1. 화면 요소 */
 const autoSignupUI = {
   openButton: document.querySelector("#openAutoSignupButton"),
   stopButton: document.querySelector("#stopAutoSignupButton"),
   modal: document.querySelector("#autoSignupModal"),
   closeButton: document.querySelector("#closeAutoSignupModalButton"),
   cancelButton: document.querySelector("#cancelAutoSignupModalButton"),
-  executeButton: document.querySelector("#executeAutoSignupButton"),
-  countInput: document.querySelector("#autoSignupDailyCount"),
-  countHelp: document.querySelector("#autoSignupCountHelp"),
+  form: document.querySelector("#autoSignupForm"),
+  countInput: document.querySelector("#autoSignupWeeklyCount"),
   modalMessage: document.querySelector("#autoSignupModalMessage"),
   status: document.querySelector("#autoSignupScheduleStatus"),
-  signupButton: document.querySelector("#runTestAccountSignupButton"),
 };
 
-/** 2. 한국 시간 기준 날짜 시작 */
-function getAutoSignupDayStart(timestamp = Date.now()) {
-  return (
-    Math.floor(
-      (timestamp + AUTO_SIGNUP_KST_OFFSET_MS) /
-      AUTO_SIGNUP_DAY_MS
-    ) *
-      AUTO_SIGNUP_DAY_MS -
-    AUTO_SIGNUP_KST_OFFSET_MS
-  );
+function getAutoSignupDayStart(timestamp) {
+  return Math.floor((timestamp + AUTO_SIGNUP_KST_OFFSET_MS) / AUTO_SIGNUP_DAY_MS) *
+    AUTO_SIGNUP_DAY_MS - AUTO_SIGNUP_KST_OFFSET_MS;
 }
 
-/** 3. 한국 시간 기준 날짜 키 */
-function getAutoSignupDayKey(timestamp = Date.now()) {
-  return new Date(timestamp + AUTO_SIGNUP_KST_OFFSET_MS)
-    .toISOString()
-    .slice(0, 10);
+function getAutoSignupWeekStart(timestamp) {
+  const dayStart = getAutoSignupDayStart(timestamp);
+  const dayOfWeek = new Date(dayStart + AUTO_SIGNUP_KST_OFFSET_MS).getUTCDay();
+  return dayStart - ((dayOfWeek + 6) % 7) * AUTO_SIGNUP_DAY_MS;
 }
 
+function getAutoSignupCutoff(plan) {
+  const hours = plan.initialDay ? 24 : 18;
+  return plan.dayStart + hours * 60 * AUTO_SIGNUP_MINUTES;
+}
 
-/** 2. 범위 내 무작위 정수 */
 function autoSignupRandom(min, max) {
   return Math.floor(Math.random() * (max - min + 1)) + min;
 }
 
-/** 3. 하루 목표 및 시작 시각 생성 */
-function createAutoSignupDailyPlan(now = Date.now(), immediate = false) {
-  const dayStart = getAutoSignupDayStart(now);
-  const target = autoSignupRandom(0, 4);
-
-  /** 첫날은 즉시, 이후에는 09~18시 사이 무작위 시작 */
-  const remaining = Math.max(0, target - 1);
-  const lastMinute = 18 * 60 - 1 - remaining * 2;
-
-  const randomMinute = autoSignupRandom(9 * 60, lastMinute);
-  const startAtMs = immediate
-    ? now
-    : dayStart + randomMinute * 60 * 1000;
-
-  return {
-    enabled: true,
-    target,
-    dayKey: getAutoSignupDayKey(now),
-    attempts: 0,
-    successes: 0,
-    lastAttemptAtMs: 0,
-    nextAtMs: target > 0 ? startAtMs : 0,
-    initialDay: immediate,
-  };
+function getAutoSignupDailyStart(dayStart) {
+  return dayStart + autoSignupRandom(9 * 60, 18 * 60 - 1) * AUTO_SIGNUP_MINUTES;
 }
 
-/** 4. 다음 실행 간격을 2~120분 사이에서 결정 */
 function getRandomAutoSignupNextAt(now, plan) {
-  const dayStart = getAutoSignupDayStart(now);
-
-  /** 첫날은 자정까지, 이후에는 18시까지만 실행 */
-  const cutoff = plan.initialDay
-    ? dayStart + AUTO_SIGNUP_DAY_MS
-    : dayStart + 18 * 60 * 60 * 1000;
-
-  /** 남은 계정들이 최소 2분 간격으로 실행될 시간 확보 */
-  const remainingAfterNext = Math.max(
-    0,
-    plan.target - plan.attempts - 1
-  );
-
-  const latestPossible = (
-    cutoff -
-    60 * 1000 -
-    remainingAfterNext * AUTO_SIGNUP_MIN_MS
-  );
-
-  const maxDelay = Math.min(
-    AUTO_SIGNUP_MAX_MS,
-    latestPossible - now
-  );
-
-  /** 남은 시간이 부족하면 당일 추가 실행하지 않음 */
-  if (maxDelay < AUTO_SIGNUP_MIN_MS) return 0;
-
-  const randomMinutes = autoSignupRandom(
-    2,
-    Math.floor(maxDelay / 60000)
-  );
-
-  return now + randomMinutes * 60000;
+  const minutesLeft = Math.floor((getAutoSignupCutoff(plan) - now - 1) / AUTO_SIGNUP_MINUTES);
+  const maxMinutes = Math.min(120, minutesLeft);
+  return maxMinutes >= 2 ? now + autoSignupRandom(2, maxMinutes) * AUTO_SIGNUP_MINUTES : 0;
 }
 
+function getRandomAutoSignupRetryAt(now, plan) {
+  const maxDelay = Math.min(5 * AUTO_SIGNUP_MINUTES, getAutoSignupCutoff(plan) - now - 1);
+  return maxDelay > 0 ? now + autoSignupRandom(1, maxDelay) : 0;
+}
 
-/** 4. 한국 시간 표시 */
 function formatAutoSignupTime(timestamp) {
   return new Date(timestamp).toLocaleString("ko-KR", {
     timeZone: "Asia/Seoul",
@@ -3139,43 +3351,51 @@ function formatAutoSignupTime(timestamp) {
   });
 }
 
-/** 5. 저장된 자동생성 일정 복원 */
-function readAutoSignupPlan() {
-  try {
-    const raw = JSON.parse(
-      localStorage.getItem(AUTO_SIGNUP_STORAGE_KEY) || "null"
-    );
+function isValidAutoSignupTarget(target) {
+  return Number.isSafeInteger(target) && target > 0;
+}
 
+function createAutoSignupPlan(now, target = null) {
+  const dayStart = getAutoSignupDayStart(now);
+  const enabled = target !== null;
+  return {
+    version: AUTO_SIGNUP_PLAN_VERSION,
+    enabled,
+    target,
+    weekStart: getAutoSignupWeekStart(now),
+    dayStart,
+    attempts: 0,
+    successes: 0,
+    nextAtMs: enabled ? now : 0,
+    initialDay: enabled,
+  };
+}
+
+function readAutoSignupPlan(now = Date.now()) {
+  try {
+    const raw = JSON.parse(localStorage.getItem(AUTO_SIGNUP_STORAGE_KEY) || "null");
     if (!raw || typeof raw !== "object") return null;
 
-    const target = Number(raw.target);
-
-    if (
-      !Number.isInteger(target) ||
-      target < 0 ||
-      target > 4 ||
-      !/^\d{4}-\d{2}-\d{2}$/.test(String(raw.dayKey || ""))
-    ) {
-      return null;
+    if (raw.version === AUTO_SIGNUP_PLAN_VERSION) {
+      if (raw.target !== null && !isValidAutoSignupTarget(raw.target)) return null;
+      if (!Number.isSafeInteger(raw.weekStart) || !Number.isSafeInteger(raw.dayStart)) return null;
+      return raw;
     }
 
-    return {
-      enabled: raw.enabled === true,
-      target,
-      dayKey: raw.dayKey,
-      attempts: Math.max(0, Number(raw.attempts) || 0),
-      successes: Math.max(0, Number(raw.successes) || 0),
-      lastAttemptAtMs: Number(raw.lastAttemptAtMs) || 0,
-      nextAtMs: Number(raw.nextAtMs) || 0,
-      initialDay: raw.initialDay === true,
-    };
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(raw.dayKey)) return null;
+    const plan = createAutoSignupPlan(now);
+    const previousDay = Date.parse(raw.dayKey + "T00:00:00+09:00");
+    if (previousDay >= plan.weekStart && previousDay <= plan.dayStart) {
+      plan.attempts = Math.max(0, Number(raw.attempts) || 0);
+      plan.successes = Math.max(0, Number(raw.successes) || 0);
+    }
+    localStorage.setItem(AUTO_SIGNUP_STORAGE_KEY, JSON.stringify(plan));
+    return plan;
   } catch {
     return null;
   }
 }
 
-
-/** 6. 실행 상태 */
 const autoSignupState = {
   plan: readAutoSignupPlan(),
   timerId: null,
@@ -3183,88 +3403,57 @@ const autoSignupState = {
   lastResult: "",
 };
 
-/** 7. 계획 저장 */
-function saveAutoSignupPlan() {
-  if (!autoSignupState.plan) return;
-
-  localStorage.setItem(
-    AUTO_SIGNUP_STORAGE_KEY,
-    JSON.stringify(autoSignupState.plan)
-  );
+function saveAutoSignupPlan(plan = autoSignupState.plan) {
+  if (plan) {
+    localStorage.setItem(AUTO_SIGNUP_STORAGE_KEY, JSON.stringify(plan));
+  }
 }
 
-
-/** 6. 매일 한국 시간 00시에 목표와 시작 시각 재설정 */
-function syncAutoSignupDay(now = Date.now()) {
+function syncAutoSignupPlan(now) {
   const plan = autoSignupState.plan;
+  if (!plan || autoSignupState.running) return;
 
-  if (!plan) return;
+  const dayStart = getAutoSignupDayStart(now);
+  const weekStart = getAutoSignupWeekStart(now);
+  if (plan.dayStart === dayStart && plan.weekStart === weekStart) return;
 
-  const today = getAutoSignupDayKey(now);
+  if (plan.weekStart !== weekStart) {
+    plan.weekStart = weekStart;
+    plan.attempts = 0;
+    plan.successes = 0;
+    autoSignupState.lastResult = "";
+  }
 
-  /** 이미 오늘의 목표가 설정되어 있다면 유지 */
-  if (plan.dayKey === today) return;
-
-  /** 자동생성 활성화 여부만 이전 설정에서 유지 */
-  const enabled = plan.enabled;
-
-  autoSignupState.plan = {
-    ...createAutoSignupDailyPlan(now, false),
-    enabled,
-  };
-
-  autoSignupState.lastResult = "";
+  plan.dayStart = dayStart;
+  plan.initialDay = false;
+  plan.nextAtMs = plan.enabled && plan.successes < plan.target
+    ? getAutoSignupDailyStart(dayStart)
+    : 0;
   saveAutoSignupPlan();
 }
 
+function getAutoSignupNextTime(now, plan) {
+  if (!plan?.enabled || plan.target === null) return null;
+  if (plan.successes >= plan.target) return plan.weekStart + AUTO_SIGNUP_WEEK_MS;
 
-
-/** 7. 다음 예약 시각 계산 */
-function getAutoSignupNextTime(now = Date.now()) {
-  const plan = autoSignupState.plan;
-
-  if (!plan?.enabled) return null;
-
-  const dayStart = getAutoSignupDayStart(now);
-  const nextMidnight = dayStart + AUTO_SIGNUP_DAY_MS;
-
-  const cutoff = plan.initialDay
-    ? nextMidnight
-    : dayStart + 18 * 60 * 60 * 1000;
-
-  /** 목표 달성 또는 당일 생성 시간 종료 시 자정까지 대기 */
-  if (
-    plan.target === 0 ||
-    plan.attempts >= plan.target ||
-    !plan.nextAtMs ||
-    plan.nextAtMs >= cutoff ||
-    now >= cutoff
-  ) {
-    return nextMidnight;
+  const cutoff = getAutoSignupCutoff(plan);
+  if (!plan.nextAtMs || plan.nextAtMs >= cutoff || now >= cutoff) {
+    return plan.dayStart + AUTO_SIGNUP_DAY_MS;
   }
-
   return Math.max(now, plan.nextAtMs);
 }
 
-
-
-/** 8. 오늘 생성 현황과 다음 실행 시각 표시 */
-function renderAutoSignupStatus() {
+function renderAutoSignupStatus(now = Date.now()) {
   const plan = autoSignupState.plan;
   const status = autoSignupUI.status;
+  autoSignupUI.stopButton.hidden = !plan?.enabled;
 
-  if (!plan) {
-    status.textContent = "자동생성이 설정되지 않았습니다.";
-    autoSignupUI.stopButton.hidden = true;
+  if (!plan || plan.target === null) {
+    status.textContent = "자동생성에 사용할 주간 생성 개수를 입력해 주세요.";
     return;
   }
 
-  autoSignupUI.stopButton.hidden = !plan.enabled;
-
-  const progress =
-    `오늘 실행 ${plan.attempts}/${plan.target}회` +
-    ` · 등록 성공 ${plan.successes}개`;
-
+  const progress = `이번 주 생성 성공 ${plan.successes}/${plan.target}개 · 시도 ${plan.attempts}회`;
   if (!plan.enabled) {
     status.textContent = `자동생성 중지됨 · ${progress}`;
     return;
@@ -3275,38 +3464,19 @@ function renderAutoSignupStatus() {
     return;
   }
 
-  /** 당일 목표를 모두 실행한 경우 */
-  if (plan.attempts >= plan.target) {
-    status.textContent =
-      `오늘 ${plan.attempts}회 생성을 완료했습니다.` +
-      ` · 등록 성공 ${plan.successes}개` +
-      ` · 다음 생성시간: 익일 00시 목표 확정 후 표시`;
+  if (plan.successes >= plan.target) {
+    status.textContent = `주간 생성 목표 달성 · ${progress} · 다음 주 월요일 00시 초기화`;
     return;
   }
 
-  const nextAt = getAutoSignupNextTime();
-
-  /** 오늘 남은 작업을 실행할 수 없는 경우 */
-  if (
-    nextAt ===
-    getAutoSignupDayStart() + AUTO_SIGNUP_DAY_MS
-  ) {
-    status.textContent =
-      `${progress} · 오늘 생성 가능 시간 종료` +
-      ` · 다음 생성시간: 익일 00시 목표 확정 후 표시`;
-    return;
-  }
-
-  status.textContent =
-    `자동생성 활성 · ${progress}` +
-    ` · 다음 생성시간: ${formatAutoSignupTime(nextAt)}` +
-    (autoSignupState.lastResult
-      ? ` · ${autoSignupState.lastResult}`
-      : "");
+  const nextAt = getAutoSignupNextTime(now, plan);
+  const next = nextAt === plan.dayStart + AUTO_SIGNUP_DAY_MS
+    ? "다음 날 00시에 생성 시간 예약"
+    : `다음 생성 시간 ${formatAutoSignupTime(nextAt)}`;
+  status.textContent = `자동생성 활성 · ${progress} · ${next}` +
+    (autoSignupState.lastResult ? ` · ${autoSignupState.lastResult}` : "");
 }
 
-
-/** 11. 실행 타이머 정리 */
 function clearAutoSignupTimer() {
   if (autoSignupState.timerId !== null) {
     window.clearTimeout(autoSignupState.timerId);
@@ -3314,124 +3484,71 @@ function clearAutoSignupTimer() {
   }
 }
 
-/** 12. 다음 자동생성 예약 */
 function scheduleAutoSignup() {
   clearAutoSignupTimer();
-  syncAutoSignupDay();
-
-  renderAutoSignupStatus();
-
-  const plan = autoSignupState.plan;
-
-  if (!plan?.enabled || autoSignupState.running) return;
-
   const now = Date.now();
-  const nextAt = getAutoSignupNextTime(now);
+  syncAutoSignupPlan(now);
+  renderAutoSignupStatus(now);
 
+  if (autoSignupState.running) return;
+  const nextAt = getAutoSignupNextTime(now, autoSignupState.plan);
   if (nextAt === null) return;
-
-  /** 자정에 일일 카운터를 갱신하도록 중간 점검 */
-  const midnight =
-    getAutoSignupDayStart(now) + AUTO_SIGNUP_DAY_MS;
-
-  const wakeAt = Math.min(nextAt, midnight);
-  const delay = Math.max(0, wakeAt - now);
 
   autoSignupState.timerId = window.setTimeout(() => {
     autoSignupState.timerId = null;
     void executeAutoSignupStep();
-  }, delay);
+  }, Math.max(0, nextAt - now));
 }
 
-
-/** 9. 무작위 간격에 따른 계정 생성 실행 */
 async function executeAutoSignupStep() {
-  syncAutoSignupDay();
-
-  const plan = autoSignupState.plan;
-
-  if (!plan?.enabled || autoSignupState.running) {
-    scheduleAutoSignup();
-    return;
-  }
-
   const now = Date.now();
-  const nextAt = getAutoSignupNextTime(now);
-  const dayStart = getAutoSignupDayStart(now);
-
-  const cutoff = plan.initialDay
-    ? dayStart + AUTO_SIGNUP_DAY_MS
-    : dayStart + 18 * 60 * 60 * 1000;
-
-  /** 목표 달성 또는 예약 시각 미도달 */
-  if (
-    plan.attempts >= plan.target ||
-    nextAt === null ||
-    now < nextAt ||
-    now >= cutoff
-  ) {
+  syncAutoSignupPlan(now);
+  const plan = autoSignupState.plan;
+  if (autoSignupState.running || getAutoSignupNextTime(now, plan) !== now) {
     scheduleAutoSignup();
     return;
   }
 
-  /** 수동 계정 생성과 충돌하면 무작위 간격으로 연기 */
-  if (autoSignupUI.signupButton.disabled) {
+  if (elements.cheonyuSignupButtons.some(button => button.disabled)) {
     plan.nextAtMs = getRandomAutoSignupNextAt(now, plan);
     autoSignupState.lastResult = "기존 작업 진행으로 실행 연기";
-
     saveAutoSignupPlan();
     scheduleAutoSignup();
     return;
   }
 
-  /** 실행 횟수를 먼저 저장하여 중복 실행 방지 */
   plan.attempts += 1;
-  plan.lastAttemptAtMs = now;
-
-  plan.nextAtMs = plan.attempts < plan.target
-    ? getRandomAutoSignupNextAt(now, plan)
-    : 0;
-
-  const executionDay = plan.dayKey;
-
+  plan.nextAtMs = getRandomAutoSignupRetryAt(now, plan);
   autoSignupState.running = true;
   autoSignupState.lastResult = "";
-
   saveAutoSignupPlan();
-  renderAutoSignupStatus();
+  renderAutoSignupStatus(now);
 
+  let outcome;
   try {
-    /** 기존 계정 생성 함수 재사용 */
-    const result = await createCheonyuAccount({
-      currentTarget: autoSignupUI.signupButton,
-    });
-
-    if (result?.outcome === "success") {
-      if (plan.dayKey === executionDay) {
-        plan.successes += 1;
-      }
-
-      autoSignupState.lastResult = "최근 계정 등록 완료";
-    } else if (result?.outcome === "canceled") {
+    const result = await createCheonyuAccount();
+    outcome = result?.outcome;
+    if (outcome === "success") {
+      plan.successes += 1;
+      autoSignupState.lastResult = result.listRegistrationFailed
+        ? "최근 생성 완료 · 계정 목록 등록 실패"
+        : "최근 계정 등록 완료";
+    } else if (outcome === "canceled") {
       autoSignupState.lastResult = "최근 가입 취소";
     } else {
       autoSignupState.lastResult = "최근 생성 실패";
     }
   } catch (error) {
-    autoSignupState.lastResult =
-      `생성 오류: ${error.message || "알 수 없는 오류"}`;
+    autoSignupState.lastResult = `생성 오류: ${error.message || "알 수 없는 오류"}`;
   } finally {
     autoSignupState.running = false;
-
-    /** 실제 작업 종료 후 다음 무작위 간격 다시 계산 */
-    if (
-      plan.dayKey === getAutoSignupDayKey() &&
-      plan.attempts < plan.target
-    ) {
-      plan.nextAtMs = getRandomAutoSignupNextAt(
-        Date.now(),
-        plan
-      );
+    const finishedAt = Date.now();
+    if (plan.successes >= plan.target) {
+      plan.nextAtMs = 0;
+    } else {
+      plan.nextAtMs = outcome === "success"
+        ? getRandomAutoSignupNextAt(finishedAt, plan)
+        : getRandomAutoSignupRetryAt(finishedAt, plan);
     }
 
     saveAutoSignupPlan();
@@ -3439,52 +3556,57 @@ async function executeAutoSignupStep() {
   }
 }
 
-
-
-/** 10. 자동생성 모달 열기 */
 function openAutoSignupModal() {
-  syncAutoSignupDay();
-
-  const plan = autoSignupState.plan;
-
-  autoSignupUI.countHelp.textContent = plan
-    ? `오늘 무작위 생성 목표: ${plan.target}회` +
-      ` · 현재 실행 ${plan.attempts}회` +
-      ` · 등록 성공 ${plan.successes}개`
-    : "실행 시 오늘 목표 0~4회를 무작위로 결정합니다. 다음 날부터 매일 00시에 새로운 목표를 정합니다.";
-
+  autoSignupUI.countInput.value = autoSignupState.plan?.target ?? "";
   autoSignupUI.modalMessage.textContent = "";
   autoSignupUI.modal.hidden = false;
-  autoSignupUI.executeButton.focus();
+  autoSignupUI.countInput.focus();
 }
 
-/** 11. 자동생성 실행 */
 function startAutoSignup() {
   if (autoSignupState.running) {
-    autoSignupUI.modalMessage.textContent =
-      "현재 생성 작업이 끝난 후 실행할 수 있습니다.";
+    autoSignupUI.modalMessage.textContent = "현재 생성 작업이 끝난 후 실행할 수 있습니다.";
     return;
   }
 
-  const now = Date.now();
-  const today = getAutoSignupDayKey(now);
-  const existing = autoSignupState.plan;
-
-  /** 같은 날 재실행해도 기존 목표와 실행 횟수 유지 */
-  if (existing?.dayKey === today) {
-    existing.enabled = true;
-  } else {
-    /** 최초 실행일만 즉시 시작 */
-    autoSignupState.plan = createAutoSignupDailyPlan(
-      now,
-      !existing
-    );
+  const target = autoSignupUI.countInput.valueAsNumber;
+  if (!isValidAutoSignupTarget(target)) {
+    autoSignupUI.modalMessage.textContent = "주간 생성 개수를 1 이상의 정수로 입력해 주세요.";
+    autoSignupUI.countInput.focus();
+    return;
   }
 
-  autoSignupState.lastResult = "";
-
-  saveAutoSignupPlan();
+  enableAutoSignup(target);
   closeAutoSignupModal();
+}
+
+function startAutoSignupFromApi({ weeklyCount }) {
+  const plan = autoSignupState.plan;
+  const target = weeklyCount ?? plan?.target;
+  if (!isValidAutoSignupTarget(target)) return { code: "APP_AUTO_SIGNUP_TARGET_REQUIRED" };
+  if (plan?.enabled && plan.target === target) return { enabled: true };
+  if (autoSignupState.running) return { code: "APP_AUTO_SIGNUP_BUSY" };
+
+  enableAutoSignup(target);
+  return { enabled: true };
+}
+
+function enableAutoSignup(target) {
+  const now = Date.now();
+  syncAutoSignupPlan(now);
+  const previous = autoSignupState.plan;
+  const plan = previous && previous.target !== null
+    ? { ...previous, enabled: true, target }
+    : { ...createAutoSignupPlan(now, target), attempts: previous?.attempts ?? 0, successes: previous?.successes ?? 0 };
+  if (plan.successes >= target) {
+    plan.nextAtMs = 0;
+  } else if (!plan.nextAtMs && now < getAutoSignupCutoff(plan)) {
+    plan.nextAtMs = plan.initialDay ? now : Math.max(now, getAutoSignupDailyStart(plan.dayStart));
+  }
+
+  saveAutoSignupPlan(plan);
+  autoSignupState.plan = plan;
+  autoSignupState.lastResult = "";
   scheduleAutoSignup();
 }
 
@@ -3497,7 +3619,7 @@ function closeAutoSignupModal() {
 
 
 
-/** 17. 중지 버튼 클릭 */
+/** 자동생성 예약 중지 */
 function stopAutoSignup() {
   const plan = autoSignupState.plan;
 
@@ -3526,15 +3648,18 @@ autoSignupUI.cancelButton.addEventListener(
   closeAutoSignupModal
 );
 
-autoSignupUI.executeButton.addEventListener(
-  "click",
-  startAutoSignup
-);
+autoSignupUI.form.addEventListener("submit", (event) => {
+  event.preventDefault();
+  startAutoSignup();
+});
 
 autoSignupUI.stopButton.addEventListener(
   "click",
   stopAutoSignup
 );
+
+window.collectorApp?.onAutoSignupStart?.(startAutoSignupFromApi);
+window.collectorApp?.onAutoSignupStop?.(stopAutoSignup);
 
 /** 19. 모달 바깥쪽 클릭 시 닫기 */
 autoSignupUI.modal.addEventListener("click", (event) => {

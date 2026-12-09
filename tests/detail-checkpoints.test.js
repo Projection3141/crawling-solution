@@ -8,6 +8,7 @@ const {
   createDetailCheckpointWriter, writeJsonAtomically, getCompletedCyclePages,
 } = require("../src/utils/detail-checkpoint");
 const { collectCcdomeDetails } = require("../src/malls/ccdome/detail");
+const { mergeCheonyuOptionBarcodes } = require("../src/malls/cheonyu/cart-stock");
 
 function fixture(overrides = {}) {
   const stored = new Map();
@@ -84,6 +85,15 @@ test("a failed checkpoint commit does not advertise another saved page", async (
   assert.equal(f.events.length, 1);
   assert.equal(disk.get(path.join(f.files.runDir, "detail-checkpoint.json")).savedThroughPage, 1);
   assert.ok(disk.has(path.join(f.files.runDir, "detail-pages", "page-000001.json")));
+});
+
+test("an empty detail page keeps its checkpoint without updating the archive or requesting a rate", async () => {
+  const f = fixture({ getConversionSnapshot: () => assert.fail("unexpected rate request") });
+  const saved = await f.writer.savePage({ ...page(1), detailItems: [] });
+  assert.equal(f.calls.length, 0);
+  assert.equal(saved.savedThroughPage, 1);
+  assert.deepEqual(f.stored.get(f.files.detailResultJson), []);
+  assert.deepEqual(f.stored.get(f.files.resultJson).map(product => product.id), ["general-only"]);
 });
 
 test("overlapping page completions are committed in order", async () => {
@@ -170,19 +180,20 @@ async function runCheonyuDetailLoop(failPage, onDetailPage) {
   assert.ok(start >= 0 && end > start);
   const targets = [1, 2, 3].map((pageNo) => ({ productId: String(pageNo), page: pageNo }));
   const groups = new Map(targets.map((target) => [target.page, [target]]));
-  const inventoryItems = targets.map((target) => ({ ...target, stockQuantity: 1 }));
+  const inventoryItems = targets.map((target) => ({ ...target, hasOption: true, optionId: "10", stockQuantity: 1 }));
   const savedCalls = [];
   const sandbox = {
-    detailPageGroups: groups, detailTargets: targets, detailItems: [], inventoryItems,
+    detailPageGroups: groups, detailTargets: targets, detailItems: [], inventoryItems, mergeCheonyuOptionBarcodes,
     pageRange: { pageStart: 1, pageEnd: 3 }, config: { mall: "cheonyu" },
-    page: {}, startedAt: 0, performance: { now: () => 1 }, runSignal: undefined,
+    page: {}, fixedProxy: false, startedAt: 0, performance: { now: () => 1 }, runSignal: undefined,
     throwIfAborted() {}, onProgress() {},
     async rotateCheonyuProxyPage({ pageNo }) {
       if (pageNo === failPage) throw new Error(`login failed at page ${pageNo}`);
       return {};
     },
     async collectCheonyuDetails(_page, products) {
-      return products.map((product) => ({ ...product, productName: "수집 완료" }));
+      return products.map((product) => ({ ...product, productName: "수집 완료",
+        detailOptionBarcodes: [{ optionId: "10", optionName: "옵션", barcode: "0123456789012" }] }));
     },
     async onDetailPage(payload) { savedCalls.push(payload); await onDetailPage(payload); },
   };
@@ -196,6 +207,7 @@ test("cheonyu saves the completed first page before next-page login fails", asyn
   assert.equal(calls.length, 1);
   assert.equal(calls[0].pageNo, 1);
   assert.deepEqual(Array.from(calls[0].inventoryItems, (item) => item.productId), ["1"]);
+  assert.equal(calls[0].inventoryItems[0].barcode, "0123456789012");
   assert.deepEqual(f.stored.get(f.files.detailResultJson).map((item) => item.id), ["1"]);
   assert.equal(f.events[0].savedCheckpoint.savedThroughPage, 1);
 });

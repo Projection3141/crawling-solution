@@ -1,10 +1,12 @@
-const { chromium } = require("playwright");
+const { chromium } = require("rebrowser-playwright");
 const { requireProxy } = require("../../utils/required-proxy");
+const { ensureDataImpulseTaskProxy } = require("../../utils/collection-proxy");
 const { performance } = require("node:perf_hooks");
 const { resolvePageRange, collectListCandidates } = require("./site");
 const { collectCheonyuDetails } = require("./detail");
 const { bindAbortToBrowser, getLightweightLaunchArgs, installLightweightNetworkPolicy } = require("../../utils/browser");
-const { installHttpBlockGuard, sleepWithSignal } = require("../../utils/site-safety");
+const { sleepWithSignal } = require("../../utils/site-safety");
+const { installCheonyuHttpBlockGuard } = require("./request-limiter");
 const { throwIfAborted, formatMs } = require("../../utils/common");
 const { readProductArchive } = require("../../utils/product-archive");
 const { getProductSourceMall } = require("../../utils/product-schema");
@@ -26,6 +28,7 @@ function selectLifecycleTargets(products, states, existingIds, config, now = Dat
 async function runCheonyuPublic(config, { browserType = chromium, onProgress = () => {},
   onListPage, onDetailPage, signal, deferDetailSuccess = false } = {}) {
   requireProxy(config.proxy, "천유 수집");
+  const proxy = ensureDataImpulseTaskProxy(config.proxy, config.proxyProvider);
   const startedAt = performance.now();
   const blocked = new AbortController();
   const runSignal = signal ? AbortSignal.any([signal, blocked.signal]) : blocked.signal;
@@ -38,8 +41,8 @@ async function runCheonyuPublic(config, { browserType = chromium, onProgress = (
   const release = bindAbortToBrowser(runSignal, browser);
   let guard;
   try {
-    const context = await browser.newContext({ viewport: config.viewport, userAgent: config.userAgent, proxy: config.proxy });
-    guard = installHttpBlockGuard(context, { hostname: new URL(config.baseUrl).hostname,
+    const context = await browser.newContext({ viewport: config.viewport, userAgent: config.userAgent, proxy });
+    guard = installCheonyuHttpBlockGuard(context, { hostname: new URL(config.baseUrl).hostname,
       statusCodes: [403, 407, 429], onBlocked: error => blocked.abort(error) });
     const policy = await installLightweightNetworkPolicy(context, config);
     const page = await context.newPage();
@@ -77,6 +80,7 @@ async function runCheonyuPublic(config, { browserType = chromium, onProgress = (
         currentPage: pageNo, pageRange, detailTargetCount: targetCount,
         currentDetailIndex: detailItems.length + (Number(progress.currentDetailIndex) || 0),
       }), runSignal);
+      throwIfAborted(runSignal);
       await onDetailPage?.({ pageNo, pageRange, products: targets, inventoryItems: [], detailItems: details });
       // When translation is selected, finalization marks success after it finishes.
       if (onDetailPage && !deferDetailSuccess) await recordDetailOutcomes({ mall: config.mall, detailItems: details });

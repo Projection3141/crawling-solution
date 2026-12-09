@@ -6,7 +6,8 @@ const { classifyCollectionFailure } = require("../src/utils/collection-failure")
 const { collectCheonyuDetails } = require("../src/malls/cheonyu/detail");
 
 function response(statusCode, url = "https://www.cheonyu.com/member/login.html", resourceType = "document") {
-  return { status: () => statusCode, url: () => url, request: () => ({ resourceType: () => resourceType }) };
+  return { status: () => statusCode, url: () => url, headers: () => ({ "retry-after": "0" }),
+    request: () => ({ resourceType: () => resourceType }) };
 }
 
 test("a tunnel error is returned to session recovery without accepting the previous page's DOM", async () => {
@@ -92,3 +93,17 @@ for (const statusCode of [403, 407, 429]) {
     assert.equal(progress.some((event) => event.detailAttempt > 1), false);
   });
 }
+
+test("detail propagates a proxy authentication error without an HTTP response or another product request", async () => {
+  const failure = Object.assign(new Error("proxy authentication required"), { code: "ERR_PROXY_AUTH_REQUESTED" });
+  let requests = 0;
+  const worker = {
+    on() {}, async close() {},
+    async goto() { requests++; throw failure; },
+  };
+  const products = ["1", "2"].map(productId => ({ productId, productUrl: `https://fixture.invalid/product/${productId}` }));
+  await assert.rejects(collectCheonyuDetails({ context: () => ({ newPage: async () => worker }) }, products, {
+    mall: "cheonyu", detailConcurrency: 1, detailRequestDelayMs: 0, detailRetryCount: 3,
+  }, () => {}), error => error === failure);
+  assert.equal(requests, 1);
+});

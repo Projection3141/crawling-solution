@@ -5,7 +5,7 @@ const fs = require("node:fs/promises");
 const http = require("node:http");
 const path = require("node:path");
 const { test } = require("node:test");
-const { chromium } = require("playwright");
+const { chromium } = require("rebrowser-playwright");
 const { createConnectionTester } = require("../electron/connection-test");
 const { getPublicDefaults } = require("../src/config");
 
@@ -130,32 +130,8 @@ test("실제 화면: 사이드바·프록시 갱신·중복 방지·결과 비�
   const page = await browser.newPage({ viewport: { width: 1440, height: 1000 } });
   const pageErrors = [];
   page.on("pageerror", (error) => pageErrors.push(error.message));
-  const calls = [];
-  const htmlCalls = [];
-  await page.exposeFunction('fixtureHtmlTest', async (input) => {
-    htmlCalls.push(input);
-    return { success: true, productId: '66658', proxyName: 'fixture proxy', reason: 'fixture parsed',
-      baseline: { file: 'fixture-archive.json', observedAt: '2026-11-01' },
-      request: { statusCode: 200, elapsedMs: 10, transfer: { bodyBytes: 1234, responseHeaderBytes: 100, decodedBodyBytes: 4000 } },
-      comparison: [{ field: 'nameKo', status: 'same', value: '<img src=x onerror=alert(1)>', baseline: 'fixture' }, { field: 'barcode', status: 'missing', value: null, baseline: '8800' }, { field: 'stockQuantity', status: 'outside-scope', value: null, baseline: 10 }],
-      browser: { available: true, receivedBytes: 5000, elapsedMs: 20 }, diagnosticPath: 'fixture-report.json' };
-  });
-  let release;
-  let reject = false;
-  await page.exposeFunction("fixtureTestConnection", async (input) => {
-    calls.push(input);
-    if (reject) throw new Error("테스트용 IPC 오류");
-    await new Promise((resolve) => { release = resolve; });
-    return {
-      success: false, startedAt: new Date().toISOString(), requestedUrl: input.url,
-      proxyName: input.proxyProfileId ? "프록시 1" : "직접 연결 (내 IP)",
-      proxyServer: input.proxyProfileId ? "http://127.0.0.1:12323" : "",
-      statusCode: null, elapsedMs: 200, finalUrl: "about:blank",
-      message: "페이지 접속 실패", errorCode: "ERR_TUNNEL_CONNECTION_FAILED",
-      error: "<img src=x onerror=alert(1)> net::ERR_TUNNEL_CONNECTION_FAILED",
-    };
-  });
   await page.addInitScript((defaults) => {
+    const fixture = window.connectionFixture = { calls: [], htmlCalls: [], reject: false };
     window.collectorApp = {
       getBrands: async () => ({ brands: [], recent: [], used: 0, remaining: 10, limit: 10 }),
       getDefaults: async () => ({ ...defaults, app: { version: "fixture" } }),
@@ -164,8 +140,27 @@ test("실제 화면: 사이드바·프록시 갱신·중복 방지·결과 비�
       getUploadApiSettings: async () => ({ uploadApiUrl: "https://fixture.invalid/", isDefault: true }),
       getCollectionUploadLogs: async () => ({ items: [], page: 1, totalPages: 1, totalCount: 0 }),
       onStateChanged: () => () => {},
-      testConnection: (input) => window.fixtureTestConnection(input),
-      testProductHtml: (input) => window.fixtureHtmlTest(input),
+      async testConnection(input) {
+        fixture.calls.push(input);
+        if (fixture.reject) throw new Error("테스트용 IPC 오류");
+        await new Promise(resolve => { fixture.release = resolve; });
+        return {
+          success: false, startedAt: new Date().toISOString(), requestedUrl: input.url,
+          proxyName: input.proxyProfileId ? "프록시 1" : "직접 연결 (내 IP)",
+          proxyServer: input.proxyProfileId ? "http://127.0.0.1:12323" : "",
+          statusCode: null, elapsedMs: 200, finalUrl: "about:blank",
+          message: "페이지 접속 실패", errorCode: "ERR_TUNNEL_CONNECTION_FAILED",
+          error: "<img src=x onerror=alert(1)> net::ERR_TUNNEL_CONNECTION_FAILED",
+        };
+      },
+      async testProductHtml(input) {
+        fixture.htmlCalls.push(input);
+        return { success: true, productId: '66658', proxyName: 'fixture proxy', reason: 'fixture parsed',
+          baseline: { file: 'fixture-archive.json', observedAt: '2026-11-01' },
+          request: { statusCode: 200, elapsedMs: 10, transfer: { bodyBytes: 1234, responseHeaderBytes: 100, decodedBodyBytes: 4000 } },
+          comparison: [{ field: 'nameKo', status: 'same', value: '<img src=x onerror=alert(1)>', baseline: 'fixture' }, { field: 'barcode', status: 'missing', value: null, baseline: '8800' }, { field: 'stockQuantity', status: 'outside-scope', value: null, baseline: 10 }],
+          browser: { available: true, receivedBytes: 5000, elapsedMs: 20 }, diagnosticPath: 'fixture-report.json' };
+      },
     };
   }, getPublicDefaults({}, "fixture-output"));
   await page.goto(address);
@@ -178,8 +173,9 @@ test("실제 화면: 사이드바·프록시 갱신·중복 방지·결과 비�
   await page.locator("#connectionTestCheckTunnel").check();
   await page.locator("#connectionTestUrl").fill("https://proxy-target.invalid/login");
   await page.locator("#connectionTestButton").click();
-  await page.waitForFunction(() => document.querySelector("#connectionTestButton").disabled);
-  await page.waitForTimeout(50);
+  await page.waitForFunction(() => window.connectionFixture.calls.length > 0);
+  assert.equal(await page.locator("#connectionTestButton").isDisabled(), true);
+  const calls = await page.evaluate(() => window.connectionFixture.calls);
   assert.equal(calls.length, 1);
   assert.equal(calls[0].proxyProfileId, "p1");
   assert.equal(calls[0].showBrowser, true);
@@ -190,7 +186,7 @@ test("실제 화면: 사이드바·프록시 갱신·중복 방지·결과 비�
   assert.equal(await page.locator("#cheonyuProxyProfileSelect").inputValue(), "");
   // 네비게이션을 이동해도 결과와 진행 중 상태를 유지한다.
   await page.locator('[data-view="runs"]').click();
-  release();
+  await page.evaluate(() => window.connectionFixture.release());
   await page.locator('[data-view="test"]').click();
   await page.waitForFunction(() => document.querySelectorAll("#connectionTestResults article").length === 1);
   assert.match(await page.locator("#connectionTestResults").innerText(), /ERR_TUNNEL_CONNECTION_FAILED/);
@@ -202,13 +198,14 @@ test("실제 화면: 사이드바·프록시 갱신·중복 방지·결과 비�
   await page.locator("#connectionTestProxy").selectOption("");
   await page.locator("#connectionTestBrowserMode").selectOption("hide");
   await page.locator("#connectionTestButton").click();
-  await page.waitForTimeout(50);
-  assert.equal(calls.length, 2);
-  assert.equal(calls[1].proxyProfileId, "");
-  assert.equal(calls[1].showBrowser, false);
-  release();
+  await page.waitForFunction(() => window.connectionFixture.calls.length > 1);
+  const directCalls = await page.evaluate(() => window.connectionFixture.calls);
+  assert.equal(directCalls.length, 2);
+  assert.equal(directCalls[1].proxyProfileId, "");
+  assert.equal(directCalls[1].showBrowser, false);
+  await page.evaluate(() => window.connectionFixture.release());
   await page.waitForFunction(() => document.querySelectorAll("#connectionTestResults article").length === 2);
-  reject = true;
+  await page.evaluate(() => { window.connectionFixture.reject = true; });
   await page.locator("#connectionTestButton").click();
   await page.waitForFunction(() => document.querySelector("#connectionTestStatus").textContent.includes("테스트용 IPC 오류"));
   assert.equal(await page.locator("#connectionTestButton").isEnabled(), true);
@@ -218,6 +215,7 @@ test("실제 화면: 사이드바·프록시 갱신·중복 방지·결과 비�
   await page.locator('#productHtmlCompareBrowser').check();
   await page.locator('#productHtmlTestButton').click();
   await page.waitForFunction(() => document.querySelector('#productHtmlTestStatus').textContent.includes('완료'));
+  const htmlCalls = await page.evaluate(() => window.connectionFixture.htmlCalls);
   assert.equal(htmlCalls.length, 1); assert.equal(htmlCalls[0].url, '66658');
   assert.equal(htmlCalls[0].compareBrowser, true); assert.equal(htmlCalls[0].showBrowser, false);
   assert.match(await page.locator('#productHtmlTestResults').innerText(), /1,234 B/);

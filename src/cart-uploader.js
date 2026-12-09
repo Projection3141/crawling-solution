@@ -3,8 +3,9 @@
 
 const {
   chromium,
-} = require("playwright");
+} = require("rebrowser-playwright");
 const { requireProxy } = require("./utils/required-proxy");
+const { ensureDataImpulseTaskProxy } = require("./utils/collection-proxy");
 const {
   installDialogAutoAccept,
   getLightweightLaunchArgs,
@@ -13,7 +14,7 @@ const {
 const {
   throwIfAborted,
 } = require("./utils/common");
-const { installHttpBlockGuard } = require("./utils/site-safety");
+const { installCheonyuHttpBlockGuard } = require("./malls/cheonyu/request-limiter");
 const {
   parseCartHtml,
   readCartHtml,
@@ -79,6 +80,7 @@ async function runCheonyuCartUpload(
   } = {},
 ) {
   requireProxy(config.proxy, "천유 장바구니");
+  config = { ...config, proxy: ensureDataImpulseTaskProxy(config.proxy, config.proxyProvider) };
   const blockController = new AbortController();
   const runSignal = signal
     ? AbortSignal.any([signal, blockController.signal])
@@ -94,8 +96,7 @@ async function runCheonyuCartUpload(
     browser = created.browser;
     context = created.context;
     const page = created.page;
-
-    blockGuard = installHttpBlockGuard(context, {
+    blockGuard = installCheonyuHttpBlockGuard(context, {
       hostname: new URL(config.baseUrl).hostname,
       label: "천유",
       onBlocked: () => {
@@ -122,7 +123,7 @@ async function runCheonyuCartUpload(
         signal: runSignal,
       },
     );
-    const cartHtml = await readCartHtml(page, config);
+    const cartHtml = await readCartHtml(page, config, { signal: runSignal });
     throwIfAborted(runSignal);
     const cartItems = parseCartHtml(cartHtml, config);
     const requestedIds = new Set(
@@ -146,7 +147,7 @@ async function runCheonyuCartUpload(
       cartItems: matchingCartItems,
     };
   } catch (error) {
-    throw blockGuard?.getError() || error;
+    throw blockGuard?.getError() || blockController.signal.reason || error;
   } finally {
     blockGuard?.dispose();
     if (context) await context.close().catch(() => null);

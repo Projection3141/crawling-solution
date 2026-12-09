@@ -1,7 +1,7 @@
 process.env.PLAYWRIGHT_BROWSERS_PATH ||= "0";
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
-const { chromium } = require("playwright");
+const { chromium } = require("rebrowser-playwright");
 const { searchCheonyuProductById } = require("../src/malls/cheonyu/product-id-search");
 
 const config = { mall: "cheonyu", category: "ALL", baseUrl: "https://www.cheonyu.com", navigationTimeoutMs: 1500 };
@@ -19,8 +19,8 @@ function detail(id, { name = `상품 ${id}`, displayedId = id, option = false, s
 }
 
 function listing(products) {
-  return `<div id="sub_list"><span id="ProductCount">${products.length}</span><ul>${products.map(({ id, href, soldOut }) =>
-    `<li>${soldOut ? '<div class="soldout_bg">품절</div>' : ""}<a class="pLink" onclick="window.name='clicked:${id}'"
+  return `<div id="sub_list"><span id="ProductCount">${products.length}</span><ul>${products.map(({ id, href, soldOut, optionBadge }) =>
+    `<li>${soldOut ? '<div class="soldout_bg">품절</div>' : ""}${optionBadge ? '<div class="m_pdt_list_icon"><img src="/img/btn_option.gif"></div>' : ""}<a class="pLink" onclick="window.name='clicked:${id}'"
       href="${href.replaceAll('&', '&amp;')}">상품 ${id}</a></li>`).join("")}</ul></div>`;
 }
 
@@ -97,6 +97,26 @@ test("barcode search clicks only the exact product ID and preserves the result l
   assert.deepEqual(details.map(url => new URL(url).searchParams.get("qIDX")), ["93213"]);
   assert.equal(product.productUrl, new URL(href, config.baseUrl).toString());
   assert.equal(await f.page.evaluate(() => window.name), "clicked:93213");
+});
+
+test("the exact search card preserves its option signal when the public detail omits options", async t => {
+  const f = await fixture(t, {
+    target: "/product/list.html?s1={id}",
+    listPage: url => {
+      const id = url.searchParams.get("s1");
+      return listing([{ id, href: `/product/view.html?qIDX=${id}`, optionBadge: true }]);
+    },
+    productDetail: id => detail(id, { option: id === "97382" }).replace("선택 1", "옵션없음"),
+  });
+  const options = { includeDetail: true, loadDetailImages: false };
+  const unconfirmed = await searchCheonyuProductById(f.page, "93213", config, undefined, options);
+  assert.equal(unconfirmed.hasOptionHint, true);
+  assert.equal(unconfirmed.detail.detailOptionKind, "unknown");
+  assert.equal(unconfirmed.detail.detailOptionReason, "OPTION_SIGNALS_WITHOUT_ROWS");
+
+  const single = await searchCheonyuProductById(f.page, "97382", config, undefined, options);
+  assert.equal(single.detail.detailOptionKind, "single");
+  assert.equal(single.detail.detailOptionReason, "EXPLICIT_NO_OPTION");
 });
 
 test("an exact sold-out product behind a different barcode result remains selectable", async t => {

@@ -1,0 +1,31 @@
+:root { color-scheme: light; font-family: "Inter", "Malgun Gothic", sans-serif; color: #202e35; background: #f1f5f4; }
+* { box-sizing: border-box; }
+body { margin: 0; }
+main { width: min(64rem, 100%); margin: auto; padding: 2.5rem clamp(1rem, 4vw, 3rem); }
+header, .bar { display: flex; align-items: center; justify-content: space-between; gap: 1rem; }
+header { margin-bottom: 1.5rem; }
+h1, h2 { margin: 0; }
+h1 { font-size: clamp(1.7rem, 5vw, 2.4rem); letter-spacing: -.05em; }
+h2 { font-size: 1.2rem; }
+section { background: white; border: 1px solid #d5deda; border-radius: .7rem; padding: clamp(1rem, 3vw, 1.6rem); margin: 1rem 0; }
+form, #issued { margin-top: 1rem; }
+label { display: block; font-size: .9rem; font-weight: 600; }
+input, select, button { font: inherit; }
+input, select { display: block; width: 100%; border: 1px solid #9aaaa3; border-radius: .35rem; padding: .65rem; margin: .4rem 0 .8rem; background: white; color: inherit; }
+button { background: #145a48; color: white; border: 1px solid #145a48; border-radius: .35rem; font-weight: 600; cursor: pointer; min-height: 2.5rem; padding: .45rem .9rem; }
+button.secondary { color: #234c41; background: white; border-color: #a8bab3; }
+button:disabled { opacity: .6; cursor: wait; }
+:focus-visible { outline: 3px solid #287ac3; outline-offset: 2px; }
+#login { max-width: 32rem; }
+.fields { display: grid; grid-template-columns: 2fr 1.4fr 1fr; gap: .9rem; }
+#issued { background: #edf6f1; padding: 1rem; border-radius: .4rem; }
+#issued p, #empty { font-size: .9rem; color: #40584e; }
+#token { font-family: ui-monospace, monospace; }
+.scroll { overflow-x: auto; }
+table { width: 100%; border-collapse: collapse; margin-top: 1rem; font-size: .86rem; }
+th, td { padding: .7rem .4rem; text-align: left; border-bottom: 1px solid #dbe2dd; }
+td { overflow-wrap: anywhere; }
+th { white-space: nowrap; }
+#status { font-size: .92rem; }
+[hidden] { display: none !important; }
+@media (max-width: 36rem) { .fields { grid-template-columns: 1fr; gap: 0; } table { min-width: 40rem; } }

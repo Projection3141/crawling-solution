@@ -235,6 +235,21 @@ test("선택한 CONNECT 진단은 브라우저 HTTP 상태와 분리하고 직�
   assert.equal(probes.length, 1);
 });
 
+test("DataImpulse 접속 테스트가 브라우저 요청과 터널 진단에 같은 연결을 사용한다", async () => {
+  const profile = { server: "http://gw.dataimpulse.com:823", username: "fixture", password: "fixture-password" };
+  const probes = [];
+  const { tester, calls } = fixture({
+    getProxy: () => profile,
+    probeTunnel: async ({ proxy }) => { probes.push(proxy); return { statusCode: 200 }; },
+  });
+  for (let i = 0; i < 2; i++) {
+    await tester.run({ url: "https://example.test", proxyProfileId: "fixture", checkTunnel: true });
+    assert.equal(calls.context[i].proxy, probes[i]);
+    assert.notEqual(probes[i].server, profile.server);
+  }
+  assert.notEqual(probes[0].server, probes[1].server);
+});
+
 test("외부 IP 확인은 요청한 경우에만 동일 context의 별도 탭으로 실행하고 실패는 접속 성공을 바꾸지 않는다", async () => {
   let contextCount = 0;
   let pageCount = 0;

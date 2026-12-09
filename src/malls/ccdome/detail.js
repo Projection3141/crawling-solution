@@ -520,6 +520,82 @@ function parseCcdomeDetailHtml(html, product, config) {
   };
 }
 
+/** 현재 상세페이지의 라이브 이미지, 가격과 상품 정보를 읽는다. */
+async function readCcdomeDetailPage(page, product, config) {
+  await prepareCcdomeDetailImages(page, config);
+
+  const liveImages = await readCcdomeImageUrlsFromPage(page);
+  const liveMeta = await readCcdomeProductMetaFromPage(page);
+  const detail = parseCcdomeDetailHtml(
+    await page.content(),
+    product,
+    config,
+  );
+
+  const liveOriginalPrice = parsePrice(liveMeta.salePriceText);
+
+  if (liveOriginalPrice > 0) {
+    detail.salePriceText = liveMeta.salePriceText;
+    detail.originalPrice = liveOriginalPrice;
+    detail.salePrice = liveOriginalPrice;
+  }
+
+  if (liveMeta.brandText) {
+    detail.brandHint = normalizeWhitespace(liveMeta.brandText);
+  }
+
+  console.log("[CCDOME DETAIL META]", {
+    productId: product.productId,
+    salePriceText: detail.salePriceText || "",
+    originalPrice: detail.originalPrice || null,
+    brandHint: detail.brandHint || "",
+  });
+
+  /** Slick 메인 이미지는 직렬화된 HTML이 아니라 라이브 DOM 결과를 사용한다. */
+  detail.mainImageUrls = liveImages.mainImageUrls;
+  detail.thumbnailImageUrls = liveImages.mainImageUrls;
+  detail.introImageUrls = liveImages.introImageUrls;
+  detail.detailImageUrls = liveImages.introImageUrls;
+  detail.images = {
+    main_img: liveImages.mainImageUrls,
+    detail_img: liveImages.introImageUrls,
+  };
+  detail.mainImageUrlsText = liveImages.mainImageUrls.join(" | ");
+  detail.thumbnailImageUrlsText = liveImages.mainImageUrls.join(" | ");
+  detail.introImageUrlsText = liveImages.introImageUrls.join(" | ");
+
+  console.log("[CCDOME DETAIL IMAGE]", {
+    productId: product.productId,
+    mainImageCount: liveImages.mainImageUrls.length,
+    detailImageCount: liveImages.introImageUrls.length,
+    ...liveImages.diagnostics,
+  });
+
+  if (!detail?.productId || !detail?.productName) {
+    throw markSiteError(
+      new Error("과자생각 상세 핵심 필드가 비어 있습니다."),
+      {
+        retryable: true,
+        code: "DETAIL_VALIDATION_FAILED",
+        stage: "ccdome-detail",
+      },
+    );
+  }
+
+  if (!Array.isArray(detail.mainImageUrls) || detail.mainImageUrls.length < 1) {
+    throw markSiteError(
+      new Error("과자생각 메인 상품 이미지가 아직 준비되지 않았습니다."),
+      {
+        retryable: true,
+        code: "MAIN_IMAGE_NOT_READY",
+        stage: "ccdome-detail-image",
+      },
+    );
+  }
+
+  return detail;
+}
+
 /** 신규 상세 작업 탭에 공통 이벤트를 연결한다. */
 async function setupCcdomeDetailWorkerPage(workerPage) {
   workerPage.on("dialog", async (dialog) => {
@@ -617,78 +693,7 @@ async function collectCcdomeDetails(
             );
           }
 
-          await prepareCcdomeDetailImages(worker.page, config);
-
-          const liveImages = await readCcdomeImageUrlsFromPage(worker.page);
-          const liveMeta = await readCcdomeProductMetaFromPage(worker.page);
-          const detail = parseCcdomeDetailHtml(
-            await worker.page.content(),
-            product,
-            config,
-          );
-
-          const liveOriginalPrice = parsePrice(liveMeta.salePriceText);
-
-          if (liveOriginalPrice > 0) {
-            detail.salePriceText = liveMeta.salePriceText;
-            detail.originalPrice = liveOriginalPrice;
-            detail.salePrice = liveOriginalPrice;
-          }
-
-          if (liveMeta.brandText) {
-            detail.brandHint = normalizeWhitespace(liveMeta.brandText);
-          }
-
-          console.log("[CCDOME DETAIL META]", {
-            productId: product.productId,
-            salePriceText: detail.salePriceText || "",
-            originalPrice: detail.originalPrice || null,
-            brandHint: detail.brandHint || "",
-          });
-
-          /** Slick 메인 이미지는 직렬화된 HTML이 아니라 라이브 DOM 결과를 사용한다. */
-          detail.mainImageUrls = liveImages.mainImageUrls;
-          detail.thumbnailImageUrls = liveImages.mainImageUrls;
-          detail.introImageUrls = liveImages.introImageUrls;
-          detail.detailImageUrls = liveImages.introImageUrls;
-          detail.images = {
-            main_img: liveImages.mainImageUrls,
-            detail_img: liveImages.introImageUrls,
-          };
-          detail.mainImageUrlsText = liveImages.mainImageUrls.join(" | ");
-          detail.thumbnailImageUrlsText = liveImages.mainImageUrls.join(" | ");
-          detail.introImageUrlsText = liveImages.introImageUrls.join(" | ");
-
-          console.log("[CCDOME DETAIL IMAGE]", {
-            productId: product.productId,
-            mainImageCount: liveImages.mainImageUrls.length,
-            detailImageCount: liveImages.introImageUrls.length,
-            ...liveImages.diagnostics,
-          });
-
-          if (!detail?.productId || !detail?.productName) {
-            throw markSiteError(
-              new Error("과자생각 상세 핵심 필드가 비어 있습니다."),
-              {
-                retryable: true,
-                code: "DETAIL_VALIDATION_FAILED",
-                stage: "ccdome-detail",
-              },
-            );
-          }
-
-          if (!Array.isArray(detail.mainImageUrls) || detail.mainImageUrls.length < 1) {
-            throw markSiteError(
-              new Error("과자생각 메인 상품 이미지가 아직 준비되지 않았습니다."),
-              {
-                retryable: true,
-                code: "MAIN_IMAGE_NOT_READY",
-                stage: "ccdome-detail-image",
-              },
-            );
-          }
-
-          return detail;
+          return readCcdomeDetailPage(worker.page, product, config);
         },
         {
           label: `과자생각 상세 상품 ${product.productId}`,
@@ -833,4 +838,5 @@ module.exports = {
   CCDOME_DETAIL,
   collectCcdomeDetails,
   parseCcdomeDetailHtml,
+  readCcdomeDetailPage,
 };

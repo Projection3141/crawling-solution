@@ -1,6 +1,7 @@
 // 천유 접속은 프록시 누락/손상 시 직접 연결로 대체하지 않는다.
 function requireProxy(proxy, label = "천유") {
   if (!proxy || !String(proxy.server || "").trim()) throw new Error(`${label} 프록시를 선택하세요.`);
+  if (String(proxy.bypass || "").trim()) throw new Error(`${label} 수집에는 프록시 우회 목록을 사용할 수 없습니다.`);
   const raw = String(proxy.server).trim();
   let url;
   try { url = new URL(/^[a-z][a-z\d+.-]*:\/\//i.test(raw) ? raw : `http://${raw}`); }

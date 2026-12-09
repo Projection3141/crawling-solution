@@ -4,9 +4,12 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
-const { chromium } = require("playwright");
+const { chromium } = require("rebrowser-playwright");
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "cheonyu-changes-"));
 process.env.PRODUCT_ARCHIVE_DIRECTORY = path.join(root, "archive");
+const { ARCHIVE_PATH } = require("../src/utils/archive-layout");
+fs.mkdirSync(path.dirname(ARCHIVE_PATH), { recursive: true });
+fs.writeFileSync(ARCHIVE_PATH, JSON.stringify({ cheonyu: [], ccdome: [] }));
 after(() => {
   assert.ok(root.startsWith(path.join(os.tmpdir(), "cheonyu-changes-")));
   fs.rmSync(root, { recursive: true, force: true });
@@ -14,7 +17,7 @@ after(() => {
 mock.method(require("../translate/convert"), "createConversionSnapshot", async () => { throw new Error("Stock runs must not request exchange rates"); });
 const { resolveRunConfig, toSafeConfig } = require("../src/config");
 const { runCollection } = require("../src/crawler");
-const { createCollectionDiagnostics } = require("../src/utils/collection-diagnostics");
+const { configureCheonyuRequestLimits } = require("../src/malls/cheonyu/request-limiter");
 const { readProductArchive, updateProductArchive } = require("../src/utils/product-archive");
 const { parseSoldOutPage, findPageLink, normalizeRestockDate, buildRestockUrl, parseRestockPage } = require("../src/malls/cheonyu/product-changes");
 const { readRestockCursor, createRestockCheckpoint, commitRestockCursor, RESTOCK_STATE_PATH } = require("../src/utils/restock-collection-state");
@@ -28,8 +31,7 @@ function config(changeType, extra = {}) {
     requestDelayMs: 0, navigationTimeoutMs: 3000, outDir: root, ...extra }, {}, root), inventoryPopupWaitMs: 500 };
 }
 function listItem(id, sold = false) {
-  return `<li><div ${sold ? 'class="soldout_bg"' : ''}><a class="pLink" href="/product/view.html?qIDX=${id}">상품 ${id}</a>
-    <input id="inPcheck" name="inPcheck" type="checkbox" value="${id}"></div></li>`;
+  return `<li><div ${sold ? 'class="soldout_bg"' : ''}><a class="pLink" href="/product/view.html?qIDX=${id}">상품 ${id}</a></div></li>`;
 }
 function optionRow(id, stock) {
   return `<tr id="inOptionTR"><td class="option_txt">${id ? `옵션 ${id}` : "옵션없음"}</td><td>
@@ -60,14 +62,15 @@ function restockPage(rows, days, lastPage = 1) {
     window.setOption = () => window.fixtureSubmitted();
     window.closeCartIn = () => { document.querySelector('#popups').innerHTML = ''; };</script>`;
 }
-function fixture(handler, { getProbeIp = () => "192.0.2.1", onPopupTimeout, onPopupOpened } = {}) {
-  const requests = [], opened = [], unexpected = [], proxies = [];
+function fixture(handler, { getProbeIp = () => "192.0.2.1", onPopupTimeout, onPopupOpened, publicCatalog = false } = {}) {
+  const requests = [], opened = [], unexpected = [], proxies = [], tabs = [];
   let submitted = 0;
   const browserType = { async launch(options) {
     const browser = await chromium.launch(options);
     return { close: () => browser.close(), async newContext(options) {
       const contextNo = proxies.push(options.proxy);
       const context = await browser.newContext({ ...options, proxy: undefined });
+      context.on("page", page => tabs.push(page));
       if (onPopupTimeout) {
         const newPage = context.newPage.bind(context);
         context.newPage = async () => {
@@ -102,7 +105,11 @@ function fixture(handler, { getProbeIp = () => "192.0.2.1", onPopupTimeout, onPo
         const url = new URL(route.request().url());
         requests.push(url);
         let body;
-        if (url.pathname === "/member/login.html") body = '<form method="post" action="/member/loginResult.html"><input name="inMID"><input name="inMPW" type="password"><button type="submit">로그인</button></form>';
+        if (publicCatalog) {
+          const tab = route.request().frame().page();
+          body = url.pathname === "/product/list.html" ? await handler(url, contextNo, tab) : undefined;
+          if (tab.isClosed()) return;
+        } else if (url.pathname === "/member/login.html") body = '<form method="post" action="/member/loginResult.html"><input name="inMID"><input name="inMPW" type="password"><button type="submit">로그인</button></form>';
         else if (url.pathname === "/member/loginResult.html") { loggedIn = true; body = logout; }
         else if (!loggedIn) { unexpected.push(url.pathname); body = "로그인 필요"; }
         else if (url.pathname === "/") body = home;
@@ -114,7 +121,7 @@ function fixture(handler, { getProbeIp = () => "192.0.2.1", onPopupTimeout, onPo
       return context;
     } };
   } };
-  return { browserType, requests, opened, proxies, assertReadOnly() {
+  return { browserType, requests, opened, proxies, tabs, assertReadOnly() {
     assert.equal(submitted, 0);
     assert.deepEqual(unexpected, []);
     assert.ok(!requests.some(url => /cart|order|product\/view/i.test(url.pathname)));
@@ -206,7 +213,7 @@ test("parallel restock preserves saved pages but neither stores a mismatched pag
   site.assertReadOnly();
 });
 
-test("restock retries an interrupted popup page without repeating the saved page or skipping its products", async () => {
+test("Decodo restock continues when its observed exit IP changes during a popup", async () => {
   const cfg = config("restock30", { accountId: "restock-recovery-fixture" });
   const pages = [
     [{ id: 87901, date: "2026-11-11" }],
@@ -224,19 +231,19 @@ test("restock retries an interrupted popup page without repeating the saved page
       if (event.stage === "proxy-session") recoveryPages.push(event.currentPage);
     },
   });
-  assert.deepEqual(recoveryPages, [2]);
+  assert.deepEqual(recoveryPages, []);
   assert.deepEqual(archivedPages, [1, 2]);
   assert.deepEqual(site.requests.filter(url => url.pathname === "/mypage/restock.html")
-    .map(url => Number(url.searchParams.get("page"))), [1, 2, 2]);
-  assert.deepEqual(site.opened, ["87901", "87902", "87902", "87903"]);
+    .map(url => Number(url.searchParams.get("page"))), [1, 2]);
+  assert.deepEqual(site.opened, ["87901", "87902", "87903"]);
   assert.deepEqual(result.payload.products.map(product => product.id), ["87901", "87902", "87903"]);
-  assert.notEqual(site.proxies[0].username, site.proxies[1].username);
-  assert.equal(site.requests.filter(url => url.pathname === "/member/loginResult.html").length, 2);
+  assert.equal(site.proxies.length, 1);
+  assert.equal(site.requests.filter(url => url.pathname === "/member/loginResult.html").length, 1);
   assert.equal((await readRestockCursor(cfg)).cursor.lastProductId, "87901");
   site.assertReadOnly();
 });
 
-test("restock retries a failed DataImpulse IP request in the same session before reconnecting at page 2", async () => {
+test("DataImpulse restock keeps one port across saved pages and skips the IP probe", async () => {
   const runId = "restock-probe-request-failure";
   const cfg = config("restock30", {
     accountId: runId,
@@ -248,71 +255,32 @@ test("restock retries a failed DataImpulse IP request in the same session before
   ];
   const resultDir = path.join(root, "cheonyu", runId);
   const readResult = filename => JSON.parse(fs.readFileSync(path.join(resultDir, filename), "utf8"));
-  const failedProbes = [];
+  let probeCount = 0;
   const site = restockFixture(() => pages, 30, {
-    getProbeIp(contextNo, opened, url) {
-      if (contextNo === 1 && opened.includes("88302")) {
-        failedProbes.push({
-          contextNo,
-          url,
-          savedPages: readResult("general-checkpoint.json").savedPages,
-          productIds: readResult("result.json").map(product => product.id),
-        });
-        throw Object.assign(new Error("Fixture request failed\nAuthorization: Basic fixture-request-secret"), {
-          code: "ERR_HTTP2_STREAM_ERROR",
-        });
-      }
-      return contextNo === 1 ? "192.0.2.1" : "192.0.2.2";
+    getProbeIp() {
+      probeCount++;
+      throw new Error("IP probe unavailable");
     },
   });
-  const diagnostics = createCollectionDiagnostics({ directory: path.join(root, "diagnostics"), runId });
-  const archivedPages = [], recoveryPages = [];
-  const result = await diagnostics.run(() => runCollection(cfg, {
+  const archivedPages = [];
+  await runCollection(cfg, {
     runId,
     browserType: site.browserType,
     onProgress(event) {
       if (event.stage === "cycle-archived") archivedPages.push(event.cycleNo);
-      if (event.stage === "proxy-session") recoveryPages.push(event.currentPage);
     },
-  }));
-  await diagnostics.flush();
-
-  assert.deepEqual(failedProbes, Array.from({ length: 3 }, () => ({
-    contextNo: 1, url: "https://api.ipify.org?format=json", savedPages: [1], productIds: ["88301"],
-  })));
-  assert.deepEqual(recoveryPages, [2]);
+  });
+  assert.equal(probeCount, 0);
   assert.deepEqual(archivedPages, [1, 2]);
   assert.deepEqual(site.requests.filter(url => url.pathname === "/mypage/restock.html")
-    .map(url => Number(url.searchParams.get("page"))), [1, 2, 2]);
-  assert.deepEqual(site.opened, ["88301", "88302", "88302", "88303"]);
-  assert.equal(site.proxies.length, 2);
-  assert.notEqual(new URL(site.proxies[0].server).port, new URL(site.proxies[1].server).port);
-  assert.equal(site.requests.filter(url => url.pathname === "/member/loginResult.html").length, 2);
+    .map(url => Number(url.searchParams.get("page"))), [1, 2]);
+  assert.deepEqual(site.opened, ["88301", "88302", "88303"]);
+  assert.equal(site.proxies.length, 1);
+  assert.equal(site.requests.filter(url => url.pathname === "/member/loginResult.html").length, 1);
   assert.deepEqual(readResult("general-checkpoint.json").savedPages, [1, 2]);
-  assert.deepEqual(result.payload.products.map(product => product.id), ["88301", "88302", "88303"]);
+  assert.deepEqual(readResult("result.json").map(product => product.id), ["88301", "88302", "88303"]);
   assert.equal((await readRestockCursor(cfg)).cursor.lastProductId, "88301");
   site.assertReadOnly();
-
-  const log = fs.readFileSync(diagnostics.filePath, "utf8");
-  assert.doesNotMatch(log, /fixture-request-secret/);
-  const events = log.trim().split(/\r?\n/).map(line => JSON.parse(line));
-  const failures = events.filter(row => ["sticky-session-check-retry", "sticky-session-failed"].includes(row.event));
-  assert.deepEqual(failures.map(({ event, details }) => [event, details.contextId, details.attempt, details.reason]), [
-    ["sticky-session-check-retry", "context-1", 1, "PROBE_REQUEST_FAILED"],
-    ["sticky-session-check-retry", "context-1", 2, "PROBE_REQUEST_FAILED"],
-    ["sticky-session-failed", "context-1", 3, "PROBE_REQUEST_FAILED"],
-  ]);
-  for (const { details } of failures) {
-    assert.equal(details.requestErrorType, "Error");
-    assert.equal(details.requestErrorCode, "ERR_HTTP2_STREAM_ERROR");
-    assert.equal(details.probeHost, "api.ipify.org");
-  }
-  const renewal = events.find(row => row.event === "sticky-checkpoint-renewal");
-  assert.equal(renewal.details.pageNo, 2);
-  assert.equal(renewal.details.reason, "PROBE_REQUEST_FAILED");
-  assert.ok(failures.at(-1).sequence < renewal.sequence);
-  assert.deepEqual(events.filter(row => row.event === "login-succeeded").map(row => row.details.contextId),
-    ["context-1", "context-2"]);
 });
 
 for (const { popupTimeouts, reloadPage, firstProductId, description } of [
@@ -394,7 +362,7 @@ for (const { popupTimeouts, reloadPage, firstProductId, description } of [
   });
 }
 
-test("change modes require login, preserve the subtype and ignore partial catalog settings", () => {
+test("only restock requires an account, and change modes preserve the subtype and full catalog scope", () => {
   for (const changeType of ["soldOut", "restock30", "restock90"]) {
     const cfg = config(changeType, { category: "12", pageStart: 3, pageEnd: 7, pageOrder: "reverse" });
     assert.equal(cfg.collectionKind, "changes");
@@ -407,7 +375,16 @@ test("change modes require login, preserve the subtype and ignore partial catalo
     assert.equal(cfg.pageOrder, "forward");
     assert.equal(toSafeConfig(cfg).changeType, changeType);
     assert.doesNotMatch(JSON.stringify(toSafeConfig(cfg)), /fixture-secret/);
-    assert.throws(() => config(changeType, { accountId: "", accountPw: "" }), /계정 정보/);
+    if (changeType === "soldOut") {
+      const guest = config(changeType, { accountId: "", accountPw: "" });
+      assert.equal(guest.anonymousCollection, true);
+      assert.equal(guest.collectionMode, "general");
+      assert.equal(guest.accountName, "비로그인");
+      assert.equal(cfg.accountId, "");
+      assert.equal(cfg.accountPw, "");
+    } else {
+      assert.throws(() => config(changeType, { accountId: "", accountPw: "" }), /계정 정보/);
+    }
   }
   assert.throws(() => config("restock14"), /세부항목/);
 });
@@ -423,7 +400,7 @@ test("sold-out selection uses only a direct div badge and an exact product idx",
   assert.ok(products.every(p => p.page === 4));
 });
 
-test("sold-out scans the full catalog and only changes existing products' sale status", async () => {
+test("sold-out scans the public catalog without an account and only changes existing products' sale status", async () => {
   await updateProductArchive([81001, 81002, 81003, 81004, 81005].map(id => ({ id: String(id), sourceMall: "cheonyu",
     nameKo: `보존 ${id}`, originalPrice: 1200, inventoryObserved: true, type: "OPTION", saleStatus: "ON_SALE",
     options: [{ id: "10", nameKo: "빨강", barcode: "8800000000010", stockQuantity: 8 }] })), { source: "general" });
@@ -432,10 +409,11 @@ test("sold-out scans the full catalog and only changes existing products' sale s
     assert.equal(url.pathname, "/product/list.html");
     assert.equal(url.searchParams.get("cateIDX"), "-1");
     const ids = url.searchParams.get("page") === "1" ? [81001, 81002, 81999] : [81003, 81004];
-    return logout + `<span id="ProductCount">5</span><div id="sub_list"><ul>${ids.map(id => listItem(id, [81001, 81003, 81999].includes(id))).join("")}</ul></div>
+    return `<span id="ProductCount">5</span><div id="sub_list"><ul>${ids.map(id => listItem(id, [81001, 81003, 81999].includes(id))).join("")}</ul></div>
       <div class="pagination"><a href="?page=2&cateIDX=-1&listSize=3">끝</a></div>`;
-  });
-  const result = await runCollection(config("soldOut"), { runId: "sold-out", browserType: site.browserType });
+  }, { publicCatalog: true });
+  const result = await runCollection(config("soldOut", { accountId: "", accountPw: "" }),
+    { runId: "sold-out", browserType: site.browserType });
   assert.equal(result.payload.summary.collectedProductCount, 5);
   assert.equal(result.payload.summary.soldOutProductCount, 3);
   assert.deepEqual(result.payload.products.map(p => p.id).sort(), ["81001", "81003"]);
@@ -449,97 +427,214 @@ test("sold-out scans the full catalog and only changes existing products' sale s
   }
   assert.equal(await archived(81999), undefined);
   assert.equal(site.opened.length, 0);
+  assert.deepEqual(site.requests.map(url => url.searchParams.get("page")), ["1", "2"]);
   site.assertReadOnly();
 });
 
-test("parallel sold-out keeps 10-page assignments disjoint and checkpoints each saved page", async t => {
-  const { collectParallelSoldOut } = require("../src/malls/cheonyu/parallel-sold-out");
-  const { createLifecycleConnection } = require("../src/malls/cheonyu/lifecycle-connection");
-  const lastPage = 23;
-  const site = fixture(url => {
-    assert.equal(url.pathname, "/product/list.html");
-    assert.equal(url.searchParams.get("cateIDX"), "-1");
-    const page = Number(url.searchParams.get("page"));
-    return logout + `<span id="ProductCount">${lastPage}</span><div id="sub_list"><ul>${listItem(83000 + page, page % 2 === 1)}</ul></div>
-      <div class="pagination"><a href="?page=${lastPage}&cateIDX=-1&listSize=1">끝</a></div>`;
-  });
-  const configForWorker = index => config("soldOut", { pageSize: 1, accountId: `worker-${index}` });
-  const browser = await site.browserType.launch({ headless: true });
-  t.after(() => browser.close());
-  const controllers = [0, 1].map(index => createLifecycleConnection(browser, configForWorker(index),
-    { label: `worker ${index}`, onProgress: () => {} }));
-  t.after(() => Promise.all(controllers.map(connection => connection.close())));
-  const progress = [], saved = [];
-  let archiveInProgress = false;
-  const result = await collectParallelSoldOut(controllers, configForWorker(0), {
-    onProgress: value => progress.push(value),
-    onCycleArchive: async ({ cycleNo, completedPages, products }) => {
-      assert.equal(archiveInProgress, false, "checkpoint writes overlap");
-      archiveInProgress = true;
-      await new Promise(resolve => setImmediate(resolve));
-      assert.deepEqual(completedPages, [cycleNo]);
-      if (cycleNo % 2 === 0) assert.deepEqual(products, []);
-      saved.push(cycleNo);
-      archiveInProgress = false;
-    },
-  });
-  const pages = Array.from({ length: lastPage }, (_, index) => index + 1);
-  assert.deepEqual(saved.toSorted((a, b) => a - b), pages);
-  assert.deepEqual(site.requests.filter(url => url.pathname === "/product/list.html")
-    .map(url => Number(url.searchParams.get("page"))).sort((a, b) => a - b), pages);
-  const assignments = new Set(progress.flatMap(({ workers }) => workers.filter(worker => worker.pageStart)
-    .map(worker => `${worker.pageStart}-${worker.pageEnd}`)));
-  assert.deepEqual([...assignments].sort(), ["1-10", "11-20", "21-23"]);
-  const final = progress.at(-1);
-  assert.ok(final.workers.every(worker => worker.status === "completed"));
-  assert.equal(final.workers.reduce((count, worker) => count + worker.completedPageCount, 0), lastPage);
-  assert.equal(result.summary.collectedProductCount, lastPage);
-  assert.equal(result.summary.soldOutProductCount, 12);
-  assert.equal(result.summary.pageRange.collectedPageCount, lastPage);
-  site.assertReadOnly();
-});
+test("public sold-out schedules five tabs in one context and gives the next ten-page block to the first free tab", { timeout: 20000 }, async t => {
+  configureCheonyuRequestLimits({ maxConcurrent: 5, minStartIntervalMs: 250 });
+  t.after(() => configureCheonyuRequestLimits());
+  const pageCount = 53;
+  const pages = Array.from({ length: pageCount }, (_, index) => index + 1);
+  const idForPage = page => String(86400 + page);
+  await updateProductArchive(pages.map(page => ({
+    id: idForPage(page), sourceMall: "cheonyu", inventoryObserved: true, stockQuantity: 8, saleStatus: "ON_SALE",
+  })), { source: "general" });
 
-test("parallel sold-out retains verified pages and stops after a worker is blocked", { timeout: 10000 }, async t => {
-  const { collectParallelSoldOut } = require("../src/malls/cheonyu/parallel-sold-out");
-  const { createLifecycleConnection } = require("../src/malls/cheonyu/lifecycle-connection");
-  const site = fixture(url => {
+  const delayed = new Set([11, 21, 31, 41]);
+  const waiting = new Set();
+  const { promise: allGroupsStarted, resolve: markAllGroupsStarted } = Promise.withResolvers();
+  const { promise: nextAssignmentStarted, resolve: releaseOtherTabs } = Promise.withResolvers();
+  t.after(() => { markAllGroupsStarted(); releaseOtherTabs(); });
+  const requestedByPage = new Map();
+  const assignments = new Map();
+  const completedPages = [];
+  let waitingAtHandoff = [];
+  let finalWorkers;
+  const site = fixture(async (url, _, tab) => {
     const page = Number(url.searchParams.get("page"));
-    if (page === 11) return { status: 429, body: "Fixture limit" };
-    return logout + `<span id="ProductCount">12</span><div id="sub_list"><ul>${listItem(83100 + page, true)}</ul></div>`;
-  });
-  const cfg = config("soldOut", { pageSize: 1 });
-  const browser = await site.browserType.launch({ headless: true });
-  const connections = [cfg, { ...cfg, accountId: "blocked-test-worker" }].map(workerConfig =>
-    createLifecycleConnection(browser, workerConfig, { label: "sold-out", onProgress: () => {} }));
-  t.after(async () => {
-    await Promise.all(connections.map(connection => connection.close()));
-    await browser.close();
-  });
-  const verified = Promise.withResolvers();
-  const blocked = Promise.withResolvers();
-  const [readFirst, readSecond] = connections.map(connection => connection.read);
-  connections[0].read = async (pageNo, ...args) => {
-    const result = await readFirst(pageNo, ...args);
-    if (pageNo === 2) {
-      verified.resolve();
-      await blocked.promise;
+    requestedByPage.set(page, tab);
+    if (delayed.has(page)) {
+      waiting.add(page);
+      if (waiting.size === delayed.size) markAllGroupsStarted();
+      await nextAssignmentStarted;
+      waiting.delete(page);
     }
-    return result;
-  };
-  connections[1].read = async (...args) => {
-    await verified.promise;
-    return readSecond(...args);
-  };
-  const saved = [];
-  await assert.rejects(collectParallelSoldOut(connections, cfg, {
-    onProgress: ({ workers }) => {
-      if (workers[1].status === "failed") blocked.resolve();
+    if (page === 2) await allGroupsStarted;
+    if (page === 51) {
+      waitingAtHandoff = [...waiting].sort((a, b) => a - b);
+      releaseOtherTabs();
+    }
+    return `<span id="ProductCount">${pageCount}</span><ul>${listItem(idForPage(page), true)}</ul>`;
+  }, { publicCatalog: true });
+  const cfg = config("soldOut", { pageSize: 1, navigationTimeoutMs: 12000, accountId: "", accountPw: "" });
+  const result = await runCollection(cfg, { runId: "sold-out-five-tabs", browserType: site.browserType,
+    signal: t.signal, onProgress(event) {
+      if (event.stage === "cycle-archived") completedPages.push(event.cycleNo);
+      if (!event.workers) return;
+      finalWorkers = event.workers;
+      for (const worker of event.workers) {
+        if (worker.pageStart != null && !assignments.has(worker.pageStart)) {
+          assignments.set(worker.pageStart, [worker.index, worker.pageEnd]);
+        }
+      }
+    } });
+
+  assert.equal(site.tabs.length, 5);
+  assert.deepEqual(site.proxies, [cfg.proxy]);
+  assert.deepEqual([...assignments.entries()], [
+    [1, [0, 10]], [11, [1, 20]], [21, [2, 30]], [31, [3, 40]], [41, [4, 50]], [51, [0, 53]],
+  ]);
+  assert.deepEqual(waitingAtHandoff, [11, 21, 31, 41]);
+  assert.equal(new Set([1, 11, 21, 31, 41].map(page => requestedByPage.get(page))).size, 5);
+  assert.equal(requestedByPage.get(51), requestedByPage.get(1));
+  assert.deepEqual(site.requests.map(url => Number(url.searchParams.get("page"))).sort((a, b) => a - b), pages);
+  assert.deepEqual(completedPages.sort((a, b) => a - b), pages);
+  assert.deepEqual(finalWorkers.map(worker => worker.status), Array(5).fill("completed"));
+  assert.equal(result.payload.summary.pageRange.collectedPageCount, pageCount);
+  assert.deepEqual(result.payload.products.map(product => product.id).sort(), pages.map(idForPage));
+  assert.ok(result.payload.products.every(product => product.saleStatus === "SOLD_OUT"));
+  site.assertReadOnly();
+});
+
+test("public sold-out preserves verified pages and stops when access is blocked", async () => {
+  await updateProductArchive([83101, 83102, 83103].map(id => ({
+    id: String(id), sourceMall: "cheonyu", inventoryObserved: true, stockQuantity: 8, saleStatus: "ON_SALE",
+  })), { source: "general" });
+  const site = fixture(url => {
+    const page = Number(url.searchParams.get("page"));
+    if (page === 3) return { status: 429, headers: { "Retry-After": "0" }, body: "Fixture limit" };
+    return `<span id="ProductCount">4</span><ul>${listItem(83100 + page, page === 1)}</ul>`;
+  }, { publicCatalog: true });
+  const cfg = config("soldOut", { pageSize: 1 });
+  const runId = "sold-out-blocked";
+  await assert.rejects(runCollection(cfg, { runId, browserType: site.browserType }), {
+    code: "SITE_ACCESS_BLOCKED", statusCode: 429,
+  });
+  const output = path.join(root, "cheonyu", runId);
+  const checkpoint = JSON.parse(fs.readFileSync(path.join(output, "general-checkpoint.json"), "utf8"));
+  assert.deepEqual(checkpoint.savedPages, [1, 2]);
+  assert.equal(checkpoint.savedThroughPage, 2);
+  assert.equal((await archived(83101)).saleStatus, "SOLD_OUT");
+  assert.equal((await archived(83102)).saleStatus, "ON_SALE");
+  assert.equal((await archived(83103)).saleStatus, "ON_SALE");
+  assert.deepEqual(site.requests.map(url => url.searchParams.get("page")), ["1", "2", "3"]);
+  site.assertReadOnly();
+});
+
+test("a blocked sold-out tab stops the other tabs and the next run reuses noncontiguous saved pages", { timeout: 25000 }, async t => {
+  configureCheonyuRequestLimits({ maxConcurrent: 5, minStartIntervalMs: 250 });
+  t.after(() => configureCheonyuRequestLimits());
+  const pageCount = 41;
+  const idForPage = page => String(86700 + page);
+  await updateProductArchive([1, 2, 11, 12].map(page => ({
+    id: idForPage(page), sourceMall: "cheonyu", inventoryObserved: true, stockQuantity: 8, saleStatus: "ON_SALE",
+  })), { source: "general" });
+  const suspended = new Set([12, 21, 31, 41]);
+  const waiting = new Set();
+  const { promise: otherTabsWaiting, resolve: markOtherTabsWaiting } = Promise.withResolvers();
+  t.after(markOtherTabsWaiting);
+  const site = fixture(async (url, _, tab) => {
+    const page = Number(url.searchParams.get("page"));
+    if (suspended.has(page)) {
+      waiting.add(page);
+      if (waiting.size === suspended.size) markOtherTabsWaiting();
+      await tab.waitForEvent("close");
+      return;
+    }
+    if (page === 2) {
+      await otherTabsWaiting;
+      return { status: 429, headers: { "Retry-After": "0" }, body: "Fixture limit" };
+    }
+    return `<span id="ProductCount">${pageCount}</span><ul>${listItem(idForPage(page), true)}</ul>`;
+  }, { publicCatalog: true });
+  const runId = "sold-out-blocked-tab";
+  const cfg = config("soldOut", { pageSize: 1, navigationTimeoutMs: 12000, outDir: path.join(root, "blocked-tab") });
+  await assert.rejects(runCollection(cfg,
+    { runId, browserType: site.browserType, signal: t.signal }), { code: "SITE_ACCESS_BLOCKED", statusCode: 429 });
+
+  const checkpoint = JSON.parse(fs.readFileSync(path.join(cfg.baseOutDir, "cheonyu", runId, "general-checkpoint.json"), "utf8"));
+  assert.deepEqual(checkpoint.savedPages, [1, 11]);
+  assert.equal(checkpoint.savedThroughPage, 1);
+  for (const page of [1, 11]) assert.equal((await archived(idForPage(page))).saleStatus, "SOLD_OUT");
+  for (const page of [2, 12]) assert.equal((await archived(idForPage(page))).saleStatus, "ON_SALE");
+  assert.deepEqual(site.requests.map(url => Number(url.searchParams.get("page"))).sort((a, b) => a - b), [1, 2, 11, 12, 21, 31, 41]);
+  assert.equal(site.tabs.length, 5);
+  assert.ok(site.tabs.every(tab => tab.isClosed()));
+  site.assertReadOnly();
+
+  await updateProductArchive([{ id: idForPage(1), sourceMall: "cheonyu", inventoryObserved: true,
+    stockQuantity: 8, saleStatus: "ON_SALE" }], { source: "inventory" });
+  assert.equal((await archived(idForPage(1))).saleStatus, "ON_SALE");
+
+  const resumedSite = fixture(url => `<span id="ProductCount">${pageCount}</span><ul>${listItem(idForPage(Number(url.searchParams.get("page"))), true)}</ul>`,
+    { publicCatalog: true });
+  let resumedCheckpoint, resumedRows;
+  const resumed = await runCollection(cfg, { runId: `${runId}-resumed`, browserType: resumedSite.browserType, signal: t.signal,
+    onProgress(event) {
+      if (event.stage !== "sold-out-resume") return;
+      resumedCheckpoint = event.savedCheckpoint;
+      resumedRows = JSON.parse(fs.readFileSync(resumedCheckpoint.files.result, "utf8"));
     },
-    onCycleArchive: ({ completedPages }) => saved.push(...completedPages),
-  }), { code: "SITE_ACCESS_BLOCKED", statusCode: 429 });
-  assert.deepEqual(saved, [1, 2]);
-  assert.deepEqual(site.requests.filter(url => url.pathname === "/product/list.html")
-    .map(url => Number(url.searchParams.get("page"))), [1, 2, 11]);
+  });
+  assert.deepEqual(resumedCheckpoint.savedPages, [1, 11]);
+  assert.deepEqual(resumedRows.map(product => product.id), [1, 11].map(idForPage));
+  assert.deepEqual(resumedSite.requests.map(url => Number(url.searchParams.get("page"))).sort((a, b) => a - b),
+    Array.from({ length: pageCount }, (_, index) => index + 1).filter(page => page !== 1 && page !== 11));
+  assert.equal(resumed.payload.summary.resumedPageCount, 2);
+  assert.equal(resumed.payload.summary.pageRange.collectedPageCount, pageCount);
+  assert.equal(resumed.payload.summary.collectedProductCount, pageCount);
+  assert.deepEqual(resumed.payload.products.map(product => product.id), [1, 2, 11, 12].map(idForPage));
+  assert.equal(resumed.payload.products.find(product => product.id === idForPage(1)).saleStatus, "SOLD_OUT");
+  assert.equal((await archived(idForPage(1))).saleStatus, "ON_SALE");
+});
+
+test("a canceled sold-out scan reuses a saved page without sold-out products and the next successful scan starts fresh", async t => {
+  configureCheonyuRequestLimits({ maxConcurrent: 5, minStartIntervalMs: 250 });
+  t.after(() => configureCheonyuRequestLimits());
+  const cfg = config("soldOut", { pageSize: 1, outDir: path.join(root, "canceled-sold-out") });
+  const makeSite = () => fixture(url => {
+    const page = Number(url.searchParams.get("page"));
+    return `<span id="ProductCount">2</span><ul>${listItem(86900 + page, page === 2)}</ul>`;
+  }, { publicCatalog: true });
+  const first = makeSite();
+  const stop = new AbortController();
+  await assert.rejects(runCollection(cfg, { runId: "canceled", browserType: first.browserType, signal: stop.signal,
+    onProgress(event) { if (event.stage === "cycle-archived" && event.cycleNo === 1) stop.abort(); },
+  }), { name: "AbortError" });
+  assert.deepEqual(first.requests.map(url => url.searchParams.get("page")), ["1"]);
+
+  const next = makeSite();
+  const resumed = await runCollection(cfg, { runId: "resumed", browserType: next.browserType });
+  assert.deepEqual(next.requests.map(url => url.searchParams.get("page")), ["2"]);
+  assert.equal(resumed.payload.summary.resumedPageCount, 1);
+  assert.equal(resumed.payload.summary.collectedProductCount, 2);
+  assert.equal(resumed.payload.summary.soldOutProductCount, 1);
+
+  const fresh = makeSite();
+  const completed = await runCollection(cfg, { runId: "fresh", browserType: fresh.browserType });
+  assert.deepEqual(fresh.requests.map(url => url.searchParams.get("page")), ["1", "2"]);
+  assert.equal(completed.payload.summary.resumedPageCount, 0);
+});
+
+test("public sold-out rejects a redirected catalog page before saving its products", async () => {
+  await updateProductArchive([{ id: "83203", sourceMall: "cheonyu", inventoryObserved: true,
+    stockQuantity: 8, saleStatus: "ON_SALE" }], { source: "general" });
+  const site = fixture(url => {
+    const page = Number(url.searchParams.get("page"));
+    if (page === 2) {
+      return `<script>history.replaceState(null, "", "?page=3&cateIDX=-1&listSize=1")</script><ul>${listItem(83203, true)}</ul>`;
+    }
+    return `<span id="ProductCount">3</span><ul>${listItem(83200 + page, true)}</ul>`;
+  }, { publicCatalog: true });
+  const cfg = config("soldOut", { pageSize: 1, outDir: path.join(root, "redirected-sold-out") });
+  const runId = "sold-out-redirected";
+  await assert.rejects(runCollection(cfg, { runId, browserType: site.browserType }),
+    /요청한 품절 확인 목록 2페이지 대신 다른 페이지로 이동했습니다/);
+  const checkpoint = JSON.parse(fs.readFileSync(path.join(cfg.baseOutDir, "cheonyu", runId, "general-checkpoint.json"), "utf8"));
+  assert.deepEqual(checkpoint.savedPages, [1]);
+  assert.equal((await archived(83203)).saleStatus, "ON_SALE");
+  site.assertReadOnly();
 });
 
 test("restock links, exact query filters, dates and scoped pagination are parsed", () => {

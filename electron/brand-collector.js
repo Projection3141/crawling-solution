@@ -3,15 +3,19 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { randomUUID } = require('node:crypto');
 const { load } = require('cheerio');
-const { chromium } = require('playwright');
+const { chromium } = require('rebrowser-playwright');
 const { resolveRunConfig, normalizeProxyCredentials } = require('../src/config');
-const { loginCheonyu } = require('../src/malls/cheonyu/site');
+const { CHEONYU_SITE, loginCheonyu } = require('../src/malls/cheonyu/site');
+const { observeCheonyuRateLimit, runCheonyuListRequest, waitForCheonyuCooldown } = require('../src/malls/cheonyu/request-limiter');
 const { getLightweightLaunchArgs, installLightweightNetworkPolicy } = require('../src/utils/browser');
 const { requireProxy } = require('../src/utils/required-proxy');
+const { isTerminalStickyConnectionError } = require('../src/utils/collection-failure');
+const { createHttpStatusError, isRetryableSiteError, withSiteRetry } = require('../src/utils/site-safety');
 
 const DAILY_LIMIT = 10;
 const BASE_URL = 'https://www.cheonyu.com';
 const SITE_LIMIT = 'CHEONYU_DOWNLOAD_LIMIT';
+const BRAND_LOGIN_REQUIRED = 'BRAND_LOGIN_REQUIRED';
 const koreaDay = (date = new Date()) => new Date(date.getTime() + 9 * 3600000).toISOString().slice(0, 10);
 const usedOnDay = (data, day) => data.attempts.filter(a => a.day === day && a.counted !== false).length;
 
@@ -142,7 +146,11 @@ async function withSiteNotices(page, operation) {
   };
   const onResponse = async response => {
     if (!isBrandDownloadResponse(response.request())) return;
-    if (response.status() === 429) return rejectNotice(limitError('HTTP 429 · 천유가 요청 횟수를 제한했습니다.'));
+    if (response.status() === 429) {
+      observeCheonyuRateLimit(response);
+      return rejectNotice(limitError('HTTP 429 · 천유가 요청 횟수를 제한했습니다.'));
+    }
+    if (response.status() >= 400) return rejectNotice(createHttpStatusError(response, '브랜드 엑셀 요청'));
     const headers = response.headers();
     if (!/text\/(html|plain)/i.test(headers['content-type']) || /attachment/i.test(headers['content-disposition'])) return;
     try {
@@ -177,11 +185,16 @@ async function validateExcel(filePath) {
   } finally { await handle.close(); }
 }
 
-async function prepareBrandDownload(page, brand, variant) {
-  const response = await page.goto(brand.url, { waitUntil: 'domcontentloaded', timeout: 60000 });
-  if (response && response.status() >= 400) throw new Error(`브랜드 페이지 접속 실패 (HTTP ${response.status()})`);
+async function prepareBrandDownload(page, brand, variant, signal) {
+  const response = await runCheonyuListRequest(() => page.goto(brand.url, { waitUntil: 'domcontentloaded', timeout: 60000 }), signal);
+  if (response && response.status() >= 400) throw createHttpStatusError(response, '브랜드 페이지 접속');
+  const url = new URL(page.url());
+  if (url.origin === BASE_URL && url.pathname === CHEONYU_SITE.urls.login) {
+    throw Object.assign(new Error('브랜드 수집 중 천유 로그인이 만료되었습니다.'), { code: BRAND_LOGIN_REQUIRED });
+  }
   await page.waitForFunction(() => typeof window.fnViewPopup === 'function' && typeof window.fnSmartsotreDownloadBrand === 'function', null, { timeout: 15000 });
   await page.evaluate(() => { document.querySelector('#popContent')?.replaceChildren(); });
+  await waitForCheonyuCooldown(signal);
   await page.evaluate(id => window.fnViewPopup('pop_smartstore_brand', `s3=${id}`), brand.id);
   const button = page.locator('.smartstore_popup a.ns-btn-info').filter({ hasText: variant === 'free' ? /^1\.무료이미지 상품정보 Excel$/ : /무료\+유료이미지 상품정보 Excel/ }).first();
   await button.waitFor({ state: 'visible', timeout: 15000 });
@@ -204,13 +217,19 @@ async function receiveDownload(page, trigger, timeoutMs = 120000) {
   }
 }
 
+function isRetryableBrandPreparationError(error, signal) {
+  return !signal.aborted && !isTerminalStickyConnectionError(error) &&
+    (error.code === BRAND_LOGIN_REQUIRED || isRetryableSiteError(error, { signal, retryUnknownErrors: false }));
+}
+
 function createBrandCollector({ directory, getProxy = () => null, browserType = chromium, login = loginCheonyu,
   now = () => new Date(), prepareDownload = prepareBrandDownload, downloadTimeoutMs = 120000 } = {}) {
   const store = createBrandStore(directory, now);
-  let active = false; let browser = null;
+  let active; let browser = null;
   async function withSession(input, operation) {
     if (active) throw new Error('브랜드 작업이 진행 중입니다. 완료 후 다시 실행하세요.');
-    active = true;
+    active = new AbortController();
+    const { signal } = active;
     try {
       if (!String(input.accountId || '').trim() || !input.accountPw) throw new Error('등록한 천유 로그인 계정을 선택하세요.');
       const proxy = input.proxyProfileId ? getProxy(input.proxyProfileId) : null;
@@ -218,20 +237,23 @@ function createBrandCollector({ directory, getProxy = () => null, browserType = 
       requireProxy(proxy, '천유 브랜드 수집');
       const normalizedProxy = normalizeProxyCredentials(proxy, '브랜드 수집 프록시');
       const config = resolveRunConfig({ mall: 'cheonyu', category: '-1', accountId: input.accountId, accountPw: input.accountPw,
+        accountMall: input.accountMall, cheonyuProxyProvider: proxy.provider,
         showBrowser: input.showBrowser, cheonyuProxyProfileId: input.proxyProfileId, cheonyuProxyServer: normalizedProxy.server,
         cheonyuProxyUsername: normalizedProxy.username, cheonyuProxyPassword: normalizedProxy.password }, {});
       browser = await browserType.launch({ headless: config.headless, args: getLightweightLaunchArgs(config) });
+      signal.throwIfAborted();
       const context = await browser.newContext({ acceptDownloads: true, viewport: config.viewport, userAgent: config.userAgent,
-        proxy: normalizedProxy });
+        proxy: config.proxy });
       await installLightweightNetworkPolicy(context, config);
       const page = await context.newPage();
       // 로그인/팝업 안내는 대기 중인 작업을 멈추지 않도록 닫는다.
       page.on('dialog', dialog => { if (page.listenerCount('dialog') === 1) void dialog.dismiss().catch(() => {}); });
-      await login(page, config, undefined, { verificationTarget: 'brands' });
-      return await operation(page);
+      const loginOnPage = () => login(page, config, signal, { verificationTarget: 'brands' });
+      await loginOnPage();
+      return await operation(page, signal, loginOnPage);
     } finally {
       try { if (browser) await browser.close(); }
-      finally { browser = null; active = false; }
+      finally { browser = null; active = undefined; }
     }
   }
   return {
@@ -247,12 +269,17 @@ function createBrandCollector({ directory, getProxy = () => null, browserType = 
       if (targets.some(brand => !brand)) throw new Error('목록에 없는 브랜드가 있습니다. 브랜드 목록을 다시 불러오세요.');
       if (!['all', 'free'].includes(input.variant || 'free')) throw new Error('엑셀 종류를 확인하세요.');
       const variant = input.variant || 'free';
-      return withSession(input, async page => {
+      return withSession(input, async (page, signal, loginOnPage) => {
         const results = [];
         for (const brand of targets) {
           let attempt; let temporary;
           try {
-            const trigger = await withSiteNotices(page, () => prepareDownload(page, brand, variant));
+            const trigger = await withSiteRetry(() => withSiteNotices(page, () => prepareDownload(page, brand, variant, signal)), {
+              label: '브랜드 엑셀 준비', maxAttempts: 3, signal,
+              shouldRetry: error => isRetryableBrandPreparationError(error, signal),
+              onRetry: ({ error }) => error.code === BRAND_LOGIN_REQUIRED ? loginOnPage() : undefined,
+            });
+            await waitForCheonyuCooldown(signal);
             attempt = store.reserve(brand, variant);
             const download = await receiveDownload(page, trigger, downloadTimeoutMs);
             const extension = path.extname(download.suggestedFilename()).toLowerCase();
@@ -288,14 +315,15 @@ function createBrandCollector({ directory, getProxy = () => null, browserType = 
             if (attempt) store.finish(attempt.id, failure);
             else if (failure.siteLimited) store.logPopupLimit(brand, variant, failure);
             results.push({ brandId: brand.id, name: brand.name, success: false, ...failure });
-            // 제한/세션 만료/파일 오류 뒤에 다음 브랜드 요청을 추가하지 않는다.
+            if (!attempt && isRetryableBrandPreparationError(error, signal)) continue;
+            // 요청 결과나 사용 횟수가 불확실하면 다운로드를 다시 제출하지 않는다.
             break;
           }
         }
         return { results, skipped: targets.slice(results.length).map(({ id, name }) => ({ id, name })), state: store.snapshot() };
       });
     },
-    close: async () => { if (browser) await browser.close(); },
+    close: async () => { active?.abort(); if (browser) await browser.close(); },
   };
 }
 

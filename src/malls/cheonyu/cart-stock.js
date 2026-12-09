@@ -292,7 +292,7 @@ async function addCheonyuProductsToCart(
       stage: "cart",
       message: "천유 기존 장바구니를 정리하고 있습니다.",
     });
-    await clearCartAll(page, context, config);
+    await clearCartAll(page, context, config, { signal });
   }
 
   const grouped = groupCheonyuRequestsByProduct(products);
@@ -443,7 +443,7 @@ async function probeCheonyuCartStock(
 
   for (let attempt = 1; attempt <= maxReadAttempts; attempt += 1) {
     throwIfAborted(signal);
-    cartHtml = await readCartHtml(page, config);
+    cartHtml = await readCartHtml(page, config, { signal });
     const allCartItems = parseCartHtml(cartHtml, {
       ...config,
       cartQty: probeQty,
@@ -546,7 +546,7 @@ async function probeCheonyuCartStock(
     const cartIds = inventoryItems
       .map((item) => item.cartCheckId || item.inPIDX)
       .filter(Boolean);
-    clearAfterResult = await clearCartByCartIds(context, cartIds, config);
+    clearAfterResult = await clearCartByCartIds(context, cartIds, config, { signal });
   }
 
   return {
@@ -679,7 +679,7 @@ function createCheonyuPopupInventoryItems({
   return Array.from(inventoryMap.values());
 }
 
-/** 상세 수집은 팝업의 품절 옵션을 보존하고 장바구니에서 확인한 옵션 바코드를 우선한다. */
+/** 재고 팝업의 품절 옵션을 보존하면서 장바구니에서 확인한 재고를 합친다. */
 function mergeCheonyuDetailInventoryItems(popupItems = [], cartItems = []) {
   const keyFor = (row) => {
     const optionId = String(row.optionId ?? "0");
@@ -700,8 +700,44 @@ function mergeCheonyuDetailInventoryItems(popupItems = [], cartItems = []) {
   return Array.from(rows.values());
 }
 
+/** 상품 상세 정보 팝업의 바코드를 옵션 ID로 연결하고 재고 관측값을 보존한다. */
+function mergeCheonyuOptionBarcodes(inventoryItems = [], detailItems = []) {
+  const detailOptions = new Map();
+  for (const detail of detailItems) {
+    if (detail.detailError || !detail.productId) continue;
+    for (const { optionId, optionName, barcode } of detail.detailOptionBarcodes || []) {
+      detailOptions.set(`${detail.productId}::${optionId}`, {
+        sourceMall: detail.sourceMall || "cheonyu",
+        categoryCode: detail.categoryCode,
+        productId: String(detail.productId),
+        productUrl: detail.productUrl,
+        productName: detail.productName,
+        hasOption: true,
+        optionId,
+        optionText: optionName,
+        barcode: barcode || null,
+        ...(detail.isSoldOut === true ? { isSoldOut: true } : {}),
+        rowSource: "detail-option-barcode",
+      });
+    }
+  }
+
+  const inventoryKeys = new Set();
+  const merged = inventoryItems.map((row) => {
+    if (row.hasOption !== true) return row;
+    const key = `${row.productId}::${row.optionId}`;
+    inventoryKeys.add(key);
+    return { ...row, barcode: detailOptions.get(key)?.barcode ?? null };
+  });
+  for (const [key, row] of detailOptions) {
+    if (!inventoryKeys.has(key)) merged.push(row);
+  }
+  return merged;
+}
+
 module.exports = {
   mergeCheonyuDetailInventoryItems,
+  mergeCheonyuOptionBarcodes,
   createCartOptionMatchKey,
   addCheonyuProductsToCart,
   analyzeCheonyuCartCoverage,

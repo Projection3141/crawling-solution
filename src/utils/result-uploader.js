@@ -6,6 +6,7 @@ const path = require("node:path");
 const { randomUUID } = require("node:crypto");
 const { throwIfAborted } = require("./common");
 const { getUploadApiUrl } = require("./upload-api-settings");
+const { ARCHIVE_TYPES } = require("./archive-types");
 
 const RESULT_UPLOAD_TIMEOUT_MS = 30000;
 let resultUploadLogRoot = "";
@@ -164,7 +165,7 @@ async function requestJsonWithAudit({
   const auditEntry = (success, error) => {
     const items = Array.isArray(requestPayload) ? requestPayload
       : Array.isArray(requestPayload?.data) ? requestPayload.data
-      : type === "아카이브" && requestPayload?.data &&
+      : (type === ARCHIVE_TYPES.integrated || type === "아카이브") && requestPayload?.data &&
           typeof requestPayload.data === "object"
         ? Object.values(requestPayload.data).filter(Array.isArray).flat()
         : validatedData;
@@ -282,7 +283,7 @@ async function requestJsonWithAudit({
   }
 }
 
-/** 상품·테스트는 type/data 객체로, 운송장은 기존 배열 그대로 POST한다. */
+/** 아카이브와 테스트 요청을 type/data JSON으로 전송한다. */
 async function postResultJson(type, data, {
   url = getUploadApiUrl(),
   signal,

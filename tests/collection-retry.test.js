@@ -24,15 +24,77 @@ test("retry accounts keep registered credentials without adding environment acco
         { ACCOUNT_ID: "env-member", ACCOUNT_PW: "env-secret" }), [], "environment credentials never become retry candidates");
 });
 
-test("every collection error hands off its unchanged range, including access and login errors", async () => {
+test("retry and barcode candidates respect both account classification and the requested site", () => {
+    for (const mall of ["cheonyu", "ccdome"]) {
+        const otherMall = mall === "cheonyu" ? "ccdome" : "cheonyu";
+        const candidates = [
+            { ...account("wrong"), mall, accountMall: otherMall },
+            { ...account("unknown"), accountMall: "unknown" },
+            { ...account("other-request"), mall: otherMall, accountMall: "" },
+            { ...account("matching"), mall, accountMall: mall },
+            account("existing"), { ...account("common"), accountMall: "" },
+        ];
+        const primary = { ...account("selected"), accountMall: mall, mall };
+        const result = getRetryAccounts(primary, candidates);
+        assert.deepEqual(result.map(a => [a.accountId, a.accountMall]),
+            [["selected", mall], ["matching", mall], ["existing", ""], ["common", ""]]);
+        assert.deepEqual(getRetryAccounts({ ...primary, accountMall: otherMall }, candidates), result.slice(1));
+    }
+});
+
+test("option barcode IPC passes only Cheonyu and shared registrations to the worker", async () => {
+    const mainSource = fs.readFileSync(path.join(__dirname, "../electron/main.js"), "utf8");
+    const context = vm.createContext({
+        activeOptionBarcodeCollection: null, getRetryAccounts, AbortController,
+        resolveRunConfig: input => ({ ...input, proxy: {} }),
+        resolveProxyProfileInput: () => ({}), selectedOutputRoot: "", getDefaultOutputRoot: () => "",
+        process: { env: {} }, createProxySlotLockKey: () => "proxy", createAccountLockKey: (_, id) => id,
+        assertCollectionAvailable() {}, cartAccountLocks: new Map(), collectionAccountLocks: new Map(),
+        findActiveRunByAccountKey: () => null, createSanitizer: () => value => value, maybeQuitAfterWork() {},
+        runCheonyuOptionBarcodeCollection: async config => Array.from(config.accounts, a => a.accountId),
+    });
+    vm.runInContext(mainSource.match(/^async function runOptionBarcodeCollection\([^]*?^\}/m)[0], context);
+    const wrong = { ...account("other"), accountMall: "ccdome" };
+    await assert.rejects(context.runOptionBarcodeCollection({ accounts: [wrong] }), /천유 계정/);
+    const ids = await context.runOptionBarcodeCollection({ proxyProfileId: "proxy", accounts: [
+        wrong, { ...account("cheonyu"), accountMall: "cheonyu" }, account("existing"),
+        { ...account("other-backup"), accountMall: "ccdome" },
+    ] });
+    assert.deepEqual(ids, ["cheonyu", "existing"]);
+});
+
+test("terminal errors never switch to a replacement account on either mall", async () => {
     for (const error of [
         Object.assign(new Error("HTTP 403"), { code: "SITE_ACCESS_BLOCKED", statusCode: 403 }),
         Object.assign(new Error("HTTP 429"), { statusCode: 429 }),
         Object.assign(new Error("login required"), { code: "CHEONYU_LOGIN_REQUIRED" }),
         Object.assign(new Error("login failed"), { code: "SITE_LOGIN_FAILED" }),
-        Object.assign(new Error("login exceeded 60 seconds"), { code: "SITE_LOGIN_TIMEOUT" }),
-        new Error("net::ERR_TUNNEL_CONNECTION_FAILED"), new Error("popup missing"),
+        Object.assign(new Error("HTTP 401"), { statusCode: 401 }),
+        Object.assign(new Error("HTTP 407"), { statusCode: 407 }),
+        new Error("net::ERR_TUNNEL_CONNECTION_FAILED"),
         Object.assign(new Error("cleanup incomplete"), { code: "CART_CLEANUP_INCOMPLETE" }),
+        Object.assign(new Error("login timed out", { cause: { code: "SITE_LOGIN_FAILED" } }), { code: "SITE_LOGIN_TIMEOUT" }),
+    ]) {
+        for (const mall of ["cheonyu", "ccdome"]) {
+            let releases = 0;
+            const failures = [];
+            await assert.rejects(runWithAccountRetry({ config: { ...config, mall }, accounts: [account("a"), account("b")],
+                runAttempt: async () => { throw error; },
+                acquire: () => assert.fail("must not switch accounts"), release: () => releases++,
+                onFailure: attempt => failures.push(attempt),
+            }), cause => cause === error);
+            assert.equal(failures.length, 1);
+            assert.equal(failures[0].config.accountName, "계정 a");
+            assert.equal(failures[0].error, error);
+            assert.equal(releases, 1);
+        }
+    }
+});
+
+test("an unanswered login or temporary collection error hands off its unchanged range", async () => {
+    for (const error of [
+        Object.assign(new Error("login exceeded 60 seconds"), { code: "SITE_LOGIN_TIMEOUT" }),
+        new Error("popup missing"),
     ]) {
         const calls = [];
         let held = "a";
@@ -68,13 +130,12 @@ test("all modes preserve their scope and settings across account replacement", (
     }
 });
 
-test("DataImpulse and Decodo replacements use fresh sessions while static proxies retain their settings", () => {
+test("DataImpulse and static proxies retain their settings across account replacement", () => {
     for (const server of ["http://gw.dataimpulse.com:823", "http://gate.decodo.com:7000", "http://proxy.test:8000"]) {
         const original = { ...config, proxy: { server, username: "fixture", password: "fixture-secret" } };
         const first = createRetryConfig(original, account("b"));
         const second = createRetryConfig(first, account("c"));
-        if (server.includes("dataimpulse")) assert.notEqual(first.proxy.server, second.proxy.server);
-        else if (server.includes("decodo")) assert.notEqual(first.proxy.username, second.proxy.username);
+        if (server.includes("decodo")) assert.notEqual(first.proxy.username, second.proxy.username);
         else assert.deepEqual(second.proxy, original.proxy);
         assert.equal(original.proxy.server, server);
     }
@@ -166,7 +227,9 @@ test("renderer attaches all same-mall accounts without changing each assigned ra
         { id: "b", loginId: "b", password: "secret-b", name: "B", mall: "cheonyu" },
         { id: "c", loginId: "c", password: "secret-c", mall: "ccdome" },
     ] } });
-    vm.runInContext(appSource.match(/^function withCollectionRetryAccounts\([^]*?^\}/m)[0], context);
+    for (const name of ["getAccountsForMall", "withCollectionRetryAccounts"]) {
+        vm.runInContext(appSource.match(new RegExp(`^function ${name}\\([^]*?^\\}`, "m"))[0], context);
+    }
     const payload = context.withCollectionRetryAccounts(config);
     assert.deepEqual(Array.from(payload.retryAccounts, item => item.accountId), ["a", "b"]);
     assert.equal(payload.inventoryProductOffset, 500);

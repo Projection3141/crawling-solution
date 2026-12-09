@@ -1,5 +1,5 @@
 const assert = require("node:assert/strict");
-const { mkdtempSync, readFileSync, rmSync, writeFileSync } = require("node:fs");
+const { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const { after, test } = require("node:test");
@@ -10,12 +10,14 @@ const { getCheonyuCartFallbackProductIds, parseListHtml } = require("../src/mall
 const {
   createCheonyuPopupInventoryItems,
   mergeCheonyuDetailInventoryItems,
+  mergeCheonyuOptionBarcodes,
   probeCheonyuCartStock,
 } = require("../src/malls/cheonyu/cart-stock");
 const { parseCartHtml } = require("../src/malls/cheonyu/cart");
 const { parseDetailHtml } = require("../src/malls/cheonyu/detail");
 const { createBackendProducts } = require("../src/utils/backend-product");
 const { ARCHIVE_PATH, updateProductArchive } = require("../src/utils/product-archive");
+mkdirSync(path.dirname(ARCHIVE_PATH), { recursive: true });
 writeFileSync(ARCHIVE_PATH, JSON.stringify({ cheonyu: [], ccdome: [] }));
 
 const config = {
@@ -150,7 +152,7 @@ test("일반 수집은 팝업 재고가 완전한 옵션·SINGLE을 장바구니
   assert.deepEqual(ids, ["12347"]);
 });
 
-test("상세 수집은 팝업 재고가 완전해도 옵션 상품을 장바구니 대상으로 포함한다", () => {
+test("상세 수집은 팝업에서 재고를 확인하지 못한 상품만 장바구니 대상으로 포함한다", () => {
   const ids = getCheonyuCartFallbackProductIds({
     collectionMode: "detail",
     selectableProducts: [product("12345"), product("12346"), product("12347")],
@@ -163,10 +165,10 @@ test("상세 수집은 팝업 재고가 완전해도 옵션 상품을 장바구�
     ],
     completePopupProductIds: ["12345", "12346", "12348"],
   });
-  assert.deepEqual(ids, ["12345", "12347"]);
+  assert.deepEqual(ids, ["12347"]);
 });
 
-test("상세 대표 바코드와 실제 장바구니의 옵션별 바코드를 각각 저장하고 품절 옵션을 보존한다", async () => {
+test("상세 수집은 재고를 유지하고 상세 정보 팝업에서 확인한 옵션별 바코드를 저장한다", async () => {
   const representativeBarcode = "8800000012345";
   const products = [{ ...product("12345"), barcode: representativeBarcode }];
   const popupOptionRows = [
@@ -191,22 +193,30 @@ test("상세 대표 바코드와 실제 장바구니의 옵션별 바코드를 �
   const cartResult = await probeCheonyuCartStock(page, {}, config, products, { popupOptionRows });
   assert.deepEqual(visitedUrls, [`${config.baseUrl}/order/cart.html`]);
   assert.equal(cartResult.coverage.optionCoverageComplete, true);
-  const inventoryItems = mergeCheonyuDetailInventoryItems(popupItems, cartResult.inventoryItems);
-  assert.equal(inventoryItems.length, 3);
-  // 병합은 원본 팝업 배열을 바꾸지 않고 대표 바코드의 옵션 전파를 차단한다.
+  const stockItems = mergeCheonyuDetailInventoryItems(popupItems, cartResult.inventoryItems);
+  assert.equal(stockItems.length, 3);
+  assert.equal(stockItems.find(row => row.optionId === "11").barcode, "0012345678901");
   assert.equal(popupItems[0].barcode, representativeBarcode);
   const detail = parseDetailHtml(detailHtml("12345", representativeBarcode), products[0], config);
+  detail.detailOptionBarcodes = [
+    { optionId: "13", optionName: "검정", barcode: "8800000000013" },
+    { optionId: "11", optionName: "빨강", barcode: "0000000000011" },
+    { optionId: "14", optionName: "초록", barcode: "8800000000014" },
+  ];
+  const inventoryItems = mergeCheonyuOptionBarcodes(stockItems, [detail]);
   const [result] = await createBackendProducts({
     collectionMode: "detail", products, inventoryItems, detailItems: [detail],
   });
   assert.equal(result.type, "OPTION");
   assert.equal(result.barcode, representativeBarcode);
   const options = new Map(result.options.map((option) => [option.id, option]));
-  assert.equal(options.size, 3);
-  assert.equal(options.get("11").barcode, "0012345678901");
-  assert.equal(options.get("12").barcode, "8800000000012");
-  assert.equal(options.get("13").barcode, null);
+  assert.equal(options.size, 4);
+  assert.equal(options.get("11").barcode, "0000000000011");
+  assert.equal(options.get("12").barcode, null);
+  assert.equal(options.get("13").barcode, "8800000000013");
   assert.equal(options.get("13").stockQuantity, 0);
+  assert.equal(options.get("14").barcode, "8800000000014");
+  assert.equal(options.get("14").stockQuantity, null);
   assert.equal(result.stockQuantity, 50);
 });
 

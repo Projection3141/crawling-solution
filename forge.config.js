@@ -4,8 +4,8 @@ const { version } = require("./package.json");
 /**
  * Electron Forge 패키징 설정이다.
  *
- * Playwright Chromium은 실제 실행 파일이므로 초기 버전에서는 ASAR를 사용하지 않는다.
- * 이후 ASAR를 적용하려면 playwright-core/.local-browsers를 반드시 unpack해야 한다.
+ * rebrowser-playwright Chromium은 실제 실행 파일이므로 초기 버전에서는 ASAR를 사용하지 않는다.
+ * 이후 ASAR를 적용하려면 rebrowser-playwright-core/.local-browsers를 반드시 unpack해야 한다.
  */
 module.exports = {
   packagerConfig: {
@@ -21,7 +21,7 @@ module.exports = {
       /[\\/]\.env$/,
       /[\\/]\.git([\\/]|$)/,
       /[\\/]\.github([\\/]|$)/,
-      /[\\/]docs([\\/]|$)/,
+      /^[\\/]docs([\\/]|$)/,
       /[\\/]out([\\/]|$)/,
       /[\\/]release([\\/]|$)/,
       /[\\/]scripts([\\/]|$)/,

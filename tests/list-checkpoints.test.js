@@ -171,6 +171,7 @@ async function verifyCollectionBlock(statusCode, failingLogin = 2) {
         if (++loginCount !== failingLogin) return {};
         browserPage.context().emit("response", {
           status: () => statusCode, url: () => "https://www.cheonyu.com/member/login.html",
+          headers: () => ({ "retry-after": "0" }),
           request: () => ({ resourceType: () => "document" }),
         });
         const error = new Error("browser aborted after HTTP block");

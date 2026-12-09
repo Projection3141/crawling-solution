@@ -50,6 +50,7 @@ async function fixture(t, { noChrome = false, spawnFailure = false, relayFailure
         const page = new EventEmitter();
         page.goto = async (url, options) => { calls.gotos.push({ url, options }); };
         const context = new EventEmitter();
+        context.request = { get: async () => assert.fail("a manual browser test must not depend on an IP probe") };
         context.pages = () => [];
         context.newCDPSession = async () => ({ send: async () => {} });
         context.newPage = async () => page;
@@ -107,6 +108,22 @@ test("PC Chrome opens a fresh manual profile behind the authentication relay", a
   assert.equal(calls.relayClosed, 1);
   assert.deepEqual(await fs.readdir(temporaryDirectory), []);
   await assert.rejects(tester.open({ mode: "chrome" }), /종료 중/);
+});
+
+test("DataImpulse browser diagnostics keep their assigned connection for the browser lifetime", async t => {
+  const { tester, calls, profile } = await fixture(t);
+  profile.server = "http://gw.dataimpulse.com:823";
+  await tester.open({ mode: "chromium", url: "https://example.test", proxyProfileId: "proxy" });
+  await tester.open({ mode: "chrome", url: "https://example.test", proxyProfileId: "proxy" });
+  assert.notEqual(calls.contexts[0].proxy.server, profile.server);
+  assert.notEqual(calls.relay[0].server, profile.server);
+  assert.notEqual(calls.contexts[0].proxy.server, calls.relay[0].server);
+  assert.equal(calls.gotos.length, 1);
+  assert.equal(calls.spawn.length, 1);
+  assert.equal(calls.browserClosed + calls.kills, 0);
+  await tester.close();
+  assert.equal(calls.browserClosed, 1);
+  assert.equal(calls.kills, 1);
 });
 
 test("Chrome setup errors release the relay and temporary profile without launching a direct browser", async t => {

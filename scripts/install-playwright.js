@@ -2,10 +2,10 @@ const path = require("node:path");
 const { spawnSync } = require("node:child_process");
 
 /**
- * npm install 직후 Playwright Chromium을 프로젝트 내부에 설치한다.
+ * npm install 직후 rebrowser-playwright Chromium을 프로젝트 내부에 설치한다.
  *
  * 설치 위치:
- * node_modules/playwright-core/.local-browsers
+ * node_modules/rebrowser-playwright-core/.local-browsers
  *
  * 이 위치는 Electron Forge가 node_modules와 함께 설치 파일에 포함한다.
  */
@@ -15,10 +15,10 @@ function installChromium() {
     return;
   }
 
-  const packageJsonPath = require.resolve("playwright/package.json");
+  const packageJsonPath = require.resolve("rebrowser-playwright/package.json");
   const cliPath = path.resolve(path.dirname(packageJsonPath), "cli.js");
 
-  console.log("[PLAYWRIGHT] Chromium 설치 시작");
+  console.log("[REBROWSER-PLAYWRIGHT] Chromium 설치 시작");
 
   const result = spawnSync(
     process.execPath,
@@ -40,7 +40,7 @@ function installChromium() {
     process.exit(result.status || 1);
   }
 
-  console.log("[PLAYWRIGHT] Chromium 설치 완료");
+  console.log("[REBROWSER-PLAYWRIGHT] Chromium 설치 완료");
 }
 
 installChromium();

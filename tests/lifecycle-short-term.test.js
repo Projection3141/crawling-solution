@@ -32,6 +32,11 @@ function fixture({ loseSession = false, leftoverCart = false, provider = "decodo
     if (reason === "TUNNEL_CONNECTION_FAILED") {
       throw new Error("page.goto: net::ERR_TUNNEL_CONNECTION_FAILED");
     }
+    if (reason === "NETWORK_RESET") throw new Error("page.goto: net::ERR_CONNECTION_RESET");
+    if (!callbacks.has(contextId)) {
+      if (reason === "PROXY_AUTH_FAILED") throw Object.assign(new Error("HTTP 407"), { statusCode: 407 });
+      return null;
+    }
     const error = sessionError(reason);
     callbacks.get(contextId)(error);
     return error;
@@ -40,8 +45,8 @@ function fixture({ loseSession = false, leftoverCart = false, provider = "decodo
     if (stage !== lossStage || currentPage !== lossPage || lossesRemaining <= 0) return;
     lossesRemaining--;
     events.push(`loss:${stage}:${currentPage}`);
-    reportFailure(context.id, lossReason);
-    if (shouldThrow) throw new Error("Target page, context or browser has been closed");
+    const failure = reportFailure(context.id, lossReason);
+    if (failure && shouldThrow) throw new Error("Target page, context or browser has been closed");
   };
   const browser = {
     async newContext(settings) {
@@ -62,13 +67,13 @@ function fixture({ loseSession = false, leftoverCart = false, provider = "decodo
       getLightweightLaunchArgs: () => [], installLightweightNetworkPolicy: async () => ({ configurePage: async () => {} }) },
     "../../utils/network-usage": { createNetworkUsageTracker: () => ({ trackPage: async () => {},
       trackContext: async context => events.push(`network:${context.id}`), finishAndLog: async () => events.push("network-finish") }) },
-    "../../utils/site-safety": { replacePage: originalRequire("../../utils/site-safety").replacePage,
+    "../../utils/site-safety": { ...originalRequire("../../utils/site-safety"),
       sleepWithSignal: async (ms, signal) => {
         events.push(`backoff:${ms}`);
         if (cancelBackoff) controller.abort(Object.assign(new Error("cancel fixture"), { name: "AbortError" }));
         if (signal.aborted) throw signal.reason;
-      },
-      installHttpBlockGuard: () => ({ dispose: () => {}, getError: () => null }) },
+      } },
+    "./request-limiter": { installCheonyuHttpBlockGuard: () => ({ dispose: () => {}, getError: () => null }) },
     "../../utils/proxy-tunnel-probe": {
       checkStickyTunnelBeforeRecovery: async ({ proxy, url, signal }) => {
         assert.equal(new URL(url).hostname.replace(/^www\./, ""), "cheonyu.com");
@@ -84,8 +89,9 @@ function fixture({ loseSession = false, leftoverCart = false, provider = "decodo
     },
     "./logger": Object.fromEntries(["Error", "Warn", "Info", "Success"].map(name => [`logCheonyu${name}`, () => {}])),
     "../../utils/collection-proxy": { ...originalRequire("../../utils/collection-proxy"),
-      monitorCollectionSession: async (context, onFailure, selectedProvider) => {
+      monitorCollectionSession: async (context, onFailure, selectedProvider, options) => {
         assert.equal(selectedProvider, provider);
+        assert.equal(options.allowIpChanges, true);
         callbacks.set(context.id, onFailure);
         let checks = 0;
         events.push(`monitor:${context.id}`);
@@ -185,7 +191,7 @@ function fixture({ loseSession = false, leftoverCart = false, provider = "decodo
       probeCheonyuCartStock: async (_page, context) => {
         events.push(`cart:${currentPage}:${context.id}`);
         if (accessStatus) {
-          callbacks.get(context.id)(sessionError("SESSION_IP_CHANGED"));
+          callbacks.get(context.id)?.(sessionError("SESSION_IP_CHANGED"));
           throw Object.assign(new Error(`HTTP ${accessStatus}`), { statusCode: accessStatus });
         }
         lose("cart", context);
@@ -217,7 +223,7 @@ function fixture({ loseSession = false, leftoverCart = false, provider = "decodo
     browserType: { launch: async () => browser },
     onCycleArchive: async ({ products, inventoryItems }) => {
       if (archiveLossAndFailure) {
-        callbacks.get(contextSettings.length)(sessionError("SESSION_IP_CHANGED"));
+        callbacks.get(contextSettings.length)?.(sessionError("SESSION_IP_CHANGED"));
         throw new Error("archive disk full");
       }
       if (failArchive) throw new Error("archive disk full");
@@ -260,27 +266,22 @@ test("short-term refuses to renew a login while the previous cart is not empty",
   assert.equal(f.events.includes("add:2:2"), false);
 });
 
-test("inventory-only uses sticky login and renews after cart cleanup without requesting missing barcodes", async () => {
+test("DataImpulse inventory-only keeps the task session after cart cleanup", async () => {
   const f = fixture({ kind: "inventory", provider: "dataimpulse" });
   await f.run();
-  assert.equal(f.contextSettings.length, 2);
+  assert.equal(f.contextSettings.length, 1);
   assert.match(f.contextSettings[0].proxy.username, /sessttl\.60/);
-  assert.ok(f.events.indexOf("login:2") > f.events.indexOf("clear:1:1"));
+  assert.deepEqual(f.events.filter(event => event.startsWith("login:")), ["login:1"]);
 });
 
-test("DataImpulse renews its 60-minute port only after saving and clearing the cart", async () => {
-  const f = fixture({ provider: "dataimpulse" });
+test("DataImpulse keeps its task port through later pages without consulting an IP probe", async () => {
+  const f = fixture({ provider: "dataimpulse", loseSession: true });
   await f.run();
-  assert.equal(f.contextSettings.length, 2);
-  assert.notEqual(f.contextSettings[0].proxy.server, f.contextSettings[1].proxy.server);
+  assert.equal(f.contextSettings.length, 1);
   for (const settings of f.contextSettings) assert.match(settings.proxy.username, /__sessttl\.60$/);
-  assert.ok(f.events.indexOf("login:2") > f.events.indexOf("clear:1:1"));
+  assert.deepEqual(f.events.filter(event => event.startsWith("add:")), ["add:1:1", "add:2:1"]);
   assert.ok(f.events.indexOf("clear:1:1") > f.events.indexOf("save:1"));
-  for (const options of [{ loseSession: true }, { leftoverCart: true }]) {
-    const failed = fixture({ provider: "dataimpulse", ...options });
-    await assert.rejects(failed.run(), { code: options.loseSession ? "DATAIMPULSE_SESSION_LOST" : "CART_CLEANUP_INCOMPLETE" });
-    assert.equal(failed.contextSettings.length, 1);
-  }
+  assert.equal(f.events.some(event => event.startsWith("monitor:")), false);
 });
 
 test("popup recovery preserves sticky login and proxy for inventory and short-term runs", async t => {
@@ -293,7 +294,7 @@ test("popup recovery preserves sticky login and proxy for inventory and short-te
           assert.equal(result.summary.collectedProductCount, 2);
           assert.equal(f.contextSettings.length, 1);
           assert.equal(f.events.filter(event => event === "login:1").length, 1);
-          assert.equal(f.events.filter(event => event === "monitor:1").length, 1);
+          assert.equal(f.events.filter(event => event === "monitor:1").length, provider === "decodo" ? 1 : 0);
           assert.equal(f.events.filter(event => event === "close-tab:1").length, 1);
           assert.ok(f.events.indexOf("save:1") > f.events.indexOf("recovered:1:1"));
           assert.ok(f.events.indexOf("clear:1:1") > f.events.indexOf("save:1"));
@@ -303,10 +304,10 @@ test("popup recovery preserves sticky login and proxy for inventory and short-te
   }
 });
 
-test("popup recovery does not retry an unclassified session failure", async () => {
-  const f = fixture({ provider: "dataimpulse", kind: "inventory", loseSession: true,
+test("Decodo popup recovery does not retry an unclassified terminal session failure", async () => {
+  const f = fixture({ provider: "decodo", kind: "inventory", loseSession: true,
     popupRecoveryMode: "popup-overload", renewSession: false });
-  await assert.rejects(f.run(), { code: "DATAIMPULSE_SESSION_LOST" });
+  await assert.rejects(f.run(), { code: "DECODO_SESSION_LOST" });
   assert.equal(f.contextSettings.length, 1);
   assert.equal(f.events.filter(event => event.startsWith("tab:")).length, 1);
   assert.equal(f.events.some(event => /^(recovered|save|cart):/.test(event)), false);
@@ -317,7 +318,8 @@ test("mid-page session loss rolls back temporary data and resumes without duplic
     for (const kind of ["inventory", "shortTerm"]) {
       for (const lossStage of ["popup", "submit", "cart", "before-archive"]) {
         await t.test(`${provider} ${kind} ${lossStage}`, async () => {
-          const f = fixture({ provider, kind, lossStage, lossPage: 2, renewSession: false });
+          const options = provider === "dataimpulse" ? { lossReason: "NETWORK_RESET" } : {};
+          const f = fixture({ provider, kind, lossStage, lossPage: 2, renewSession: false, ...options });
           const result = await f.run();
           assert.equal(result.summary.collectedProductCount, 2);
           assert.equal(result.products.length, 2);
@@ -326,6 +328,7 @@ test("mid-page session loss rolls back temporary data and resumes without duplic
           assert.deepEqual(f.events.filter(e => e.startsWith("save:")), ["save:1", "save:2"]);
           assert.deepEqual(f.events.filter(e => e.startsWith("add:")), ["add:1:1", "add:2:1", "add:2:2"]);
           assert.equal(f.contextSettings.length, 2);
+          if (provider === "dataimpulse") assert.equal(f.contextSettings[0].proxy, f.contextSettings[1].proxy);
           assert.equal(f.events.filter(e => e === "browser-close").length, 1);
           assert.equal(f.events.filter(e => e === "network-finish").length, 1);
           assert.ok(f.events.indexOf("network-finish") > f.events.indexOf("save:2"));
@@ -339,7 +342,7 @@ test("mid-page session loss rolls back temporary data and resumes without duplic
 test("loss during a successful save or cleanup preserves the committed page, including the last page", async t => {
   for (const lossStage of ["archive", "cleanup"]) {
     for (const lossPage of [1, 2]) await t.test(`${lossStage} page ${lossPage}`, async () => {
-      const f = fixture({ kind: "inventory", provider: "dataimpulse", lossStage, lossPage, renewSession: false });
+      const f = fixture({ kind: "inventory", provider: "decodo", lossStage, lossPage, renewSession: false });
       const result = await f.run();
       assert.equal(result.products.length, 2);
       assert.equal(result.inventoryItems.length, 2);
@@ -355,7 +358,7 @@ test("loss during a successful save or cleanup preserves the committed page, inc
 
 test("first page and reverse-order recovery retain traversal order and ignore late retired callbacks", async t => {
   for (const reverse of [false, true]) await t.test(`reverse=${reverse}`, async () => {
-    const f = fixture({ kind: "inventory", provider: "dataimpulse", reverse,
+    const f = fixture({ kind: "inventory", provider: "decodo", reverse,
       lossStage: "submit", lossPage: reverse ? 2 : 1, renewSession: false, lateCallback: true });
     const result = await f.run();
     assert.equal(result.products.length, 2);
@@ -366,22 +369,23 @@ test("first page and reverse-order recovery retain traversal order and ignore la
 });
 
 test("repeated mid-page loss stops after three recoveries; backoff remains cancellable", async () => {
-  const f = fixture({ provider: "dataimpulse", kind: "inventory", lossStage: "cart", losses: 10, renewSession: false });
-  await assert.rejects(f.run(), { code: "DATAIMPULSE_SESSION_LOST" });
+  const f = fixture({ provider: "decodo", kind: "inventory", lossStage: "cart", losses: 10, renewSession: false });
+  await assert.rejects(f.run(), { code: "DECODO_SESSION_LOST" });
   assert.equal(f.contextSettings.length, 4);
   assert.equal(f.events.some(e => e.startsWith("save:")), false);
   assert.deepEqual(f.events.filter(e => e.startsWith("backoff:")), ["backoff:5000", "backoff:15000", "backoff:30000"]);
   assert.equal(f.events.filter(e => e === "network-finish").length, 1);
-  const cancelled = fixture({ provider: "dataimpulse", lossStage: "cart", cancelBackoff: true, renewSession: false });
+  const cancelled = fixture({ provider: "decodo", lossStage: "cart", cancelBackoff: true, renewSession: false });
   await assert.rejects(cancelled.run(), { name: "AbortError" });
   assert.equal(cancelled.contextSettings.length, 1);
 });
 
-test("expiry recovers mid-page but authentication failure does not", async () => {
+test("DataImpulse continues after expiry and stops on actual proxy authentication failure", async () => {
   const expired = fixture({ provider: "dataimpulse", lossStage: "cart", lossReason: "SESSION_EXPIRED", renewSession: false });
-  assert.equal((await expired.run()).products.length, 2);
+  assert.equal((await expired.run()).summary.collectedProductCount, 2);
+  assert.equal(expired.contextSettings.length, 1);
   const auth = fixture({ provider: "dataimpulse", lossStage: "cart", lossReason: "PROXY_AUTH_FAILED", renewSession: false });
-  await assert.rejects(auth.run(), { code: "DATAIMPULSE_SESSION_LOST" });
+  await assert.rejects(auth.run(), { statusCode: 407 });
   assert.equal(auth.contextSettings.length, 1);
 });
 
@@ -397,18 +401,17 @@ test("simultaneous IP changes never mask site blocks, proxy authentication or di
   assert.equal(f.contextSettings.length, 1);
 });
 
-test("a session lost after final cleanup still completes with all saved data", async () => {
+test("DataImpulse IP change after final cleanup preserves a successful result", async () => {
   const f = fixture({ kind: "inventory", provider: "dataimpulse", lossStage: "after-cleanup", lossPage: 2, renewSession: false });
-  const result = await f.run();
-  assert.equal(result.products.length, 2);
+  assert.equal((await f.run()).summary.collectedProductCount, 2);
   assert.deepEqual(f.events.filter(e => e.startsWith("add:")), ["add:1:1", "add:2:1"]);
   assert.deepEqual(f.events.filter(e => e.startsWith("save:")), ["save:1", "save:2"]);
   assert.equal(f.events.filter(e => e === "network-finish").length, 1);
 });
 
 test("concurrent runs recover independently and retain their own saved pages and usage lifecycle", async () => {
-  const a = fixture({ provider: "dataimpulse", kind: "inventory", lossStage: "submit", renewSession: false });
-  const b = fixture({ provider: "dataimpulse", kind: "inventory", lossStage: "archive", lossPage: 2, renewSession: false });
+  const a = fixture({ provider: "decodo", kind: "inventory", lossStage: "submit", renewSession: false });
+  const b = fixture({ provider: "decodo", kind: "inventory", lossStage: "archive", lossPage: 2, renewSession: false });
   const results = await Promise.all([a.run(), b.run()]);
   for (const result of results) assert.equal(result.products.length, 2);
   assert.deepEqual(a.events.filter(e => e.startsWith("add:")), ["add:1:1", "add:1:2", "add:2:2"]);
@@ -426,6 +429,11 @@ test("renewal failures during login, validation and handover resume the saved ne
         const f = fixture({ provider, kind: "inventory", candidateFailures: 1, failureStage });
         const result = await f.run();
         assert.equal(result.summary.collectedProductCount, 2);
+        if (provider === "dataimpulse") {
+          assert.equal(f.contextSettings.length, 1);
+          assert.deepEqual(f.events.filter(e => e.startsWith("add:")), ["add:1:1", "add:2:1"]);
+          return;
+        }
         assert.equal(f.contextSettings.length, 3);
         assert.deepEqual(f.events.filter(e => e.startsWith("add:")), ["add:1:1", "add:2:3"]);
         assert.deepEqual(f.events.filter(e => e.startsWith("save:")), ["save:1", "save:2"]);
@@ -440,7 +448,7 @@ test("renewal failures during login, validation and handover resume the saved ne
 
 test("expired or changed sessions at a saved checkpoint renew without needing the dead session", async t => {
   for (const reason of ["SESSION_EXPIRED", "SESSION_IP_CHANGED"]) await t.test(reason, async () => {
-    const f = fixture({ provider: "dataimpulse", renewSession: false, boundaryFailureReason: reason });
+    const f = fixture({ provider: "decodo", renewSession: false, boundaryFailureReason: reason });
     await f.run();
     assert.equal(f.contextSettings.length, 2);
     assert.deepEqual(f.events.filter(e => e.startsWith("add:")), ["add:1:1", "add:2:2"]);
@@ -449,8 +457,8 @@ test("expired or changed sessions at a saved checkpoint renew without needing th
 
 test("renewal retries are bounded across preparation and handover, with the checkpoint retained", async t => {
   for (const failureStage of ["login", "after-login", "handover"]) await t.test(failureStage, async () => {
-    const f = fixture({ provider: "dataimpulse", candidateFailures: 10, failureStage });
-    await assert.rejects(f.run(), { code: "DATAIMPULSE_SESSION_LOST" });
+    const f = fixture({ provider: "decodo", candidateFailures: 10, failureStage });
+    await assert.rejects(f.run(), { code: "DECODO_SESSION_LOST" });
     assert.equal(f.contextSettings.length, 4, "original session plus at most three new sessions");
     assert.deepEqual(f.events.filter(e => e.startsWith("save:")), ["save:1"]);
     assert.deepEqual(f.events.filter(e => e.startsWith("add:")), ["add:1:1"]);
@@ -459,12 +467,12 @@ test("renewal retries are bounded across preparation and handover, with the chec
 
 test("authentication, cart leftovers, cancellation and failed saves are never retried as renewal", async t => {
   for (const [options, expected, count] of [
-    [{ candidateFailures: 3, candidateFailureReason: "PROXY_AUTH_FAILED" }, { code: "DATAIMPULSE_SESSION_LOST" }, 2],
+    [{ candidateFailures: 3, candidateFailureReason: "PROXY_AUTH_FAILED" }, { code: "DECODO_SESSION_LOST" }, 2],
     [{ candidateCartLeftover: true }, { code: "CART_CLEANUP_INCOMPLETE" }, 2],
     [{ cancelRenewal: true }, { name: "AbortError" }, 2],
     [{ failArchive: true }, /archive disk full/, 1],
   ]) await t.test(JSON.stringify(options), async () => {
-    const f = fixture({ provider: "dataimpulse", ...options });
+    const f = fixture({ provider: "decodo", ...options });
     await assert.rejects(f.run(), expected);
     assert.equal(f.contextSettings.length, count);
     assert.equal(f.events.some(e => e.startsWith("add:2:")), false);
@@ -476,10 +484,10 @@ test("a lost first probe or a tunnel failure on first login gets a new session b
     ["probe", "SESSION_IP_CHANGED"],
     ["login", "TUNNEL_CONNECTION_FAILED"],
   ]) await t.test(initialFailureStage, async () => {
-    const f = fixture({ provider: "dataimpulse", renewSession: false, initialFailureStage, initialFailureReason });
+    const f = fixture({ provider: "decodo", renewSession: false, initialFailureStage, initialFailureReason });
     const result = await f.run();
     assert.equal(result.summary.collectedProductCount, 2);
-    assert.notEqual(f.contextSettings[0].proxy.server, f.contextSettings[1].proxy.server);
+    assert.notEqual(f.contextSettings[0].proxy.username, f.contextSettings[1].proxy.username);
     assert.deepEqual(f.events.filter(e => e.startsWith("add:")), ["add:1:2", "add:2:2"]);
     assert.equal(f.events.includes("clear:0:1"), false);
     assert.ok(f.events.includes("clear:0:2"));
@@ -489,11 +497,11 @@ test("a lost first probe or a tunnel failure on first login gets a new session b
 
 test("a verified tunnel failure reopens the same-account session at the correct saved boundary", async t => {
   for (const lossStage of ["popup", "cart", "cleanup"]) await t.test(lossStage, async () => {
-    const f = fixture({ provider: "dataimpulse", renewSession: false, lossStage, lossPage: 2,
+    const f = fixture({ provider: "decodo", renewSession: false, lossStage, lossPage: 2,
       lossReason: "TUNNEL_CONNECTION_FAILED" });
     const result = await f.run();
     assert.equal(result.summary.collectedProductCount, 2);
-    assert.notEqual(f.contextSettings[0].proxy.server, f.contextSettings[1].proxy.server);
+    assert.notEqual(f.contextSettings[0].proxy.username, f.contextSettings[1].proxy.username);
     assert.deepEqual(f.events.filter(e => e.startsWith("save:")), ["save:1", "save:2"]);
     assert.deepEqual(f.events.filter(e => e.startsWith("add:")), lossStage === "cleanup"
       ? ["add:1:1", "add:2:1"] : ["add:1:1", "add:2:1", "add:2:2"]);
@@ -513,7 +521,7 @@ test("a replacement login verifies its own failed tunnel before preparing anothe
 
 test("denied tunnels and rejected site login never acquire another session", async t => {
   for (const tunnelStatus of [403, 407, 429]) await t.test(String(tunnelStatus), async () => {
-    const f = fixture({ provider: "dataimpulse", renewSession: false, lossStage: "popup", lossPage: 2,
+    const f = fixture({ provider: "decodo", renewSession: false, lossStage: "popup", lossPage: 2,
       lossReason: "TUNNEL_CONNECTION_FAILED", tunnelStatus });
     await assert.rejects(f.run(), { statusCode: tunnelStatus });
     assert.equal(f.contextSettings.length, 1);

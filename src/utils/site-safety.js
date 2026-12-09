@@ -200,7 +200,7 @@ function installHttpBlockGuard(
     );
 
     try {
-      Promise.resolve(onBlocked?.(blockedError)).catch(() => null);
+      Promise.resolve(onBlocked?.(blockedError, response)).catch(() => null);
     } catch {
       /** 차단 오류가 원래 종료 원인으로 유지되도록 callback 오류는 무시한다. */
     }
@@ -438,6 +438,7 @@ async function gotoWithSiteRetry(
     acceptReadySelectorAfterNavigationError = false,
     handoffProxyFailure = false,
     onNavigationErrorReady,
+    runNavigation = operation => operation(),
     validate,
     beforeAttempt,
     onRetry,
@@ -456,14 +457,16 @@ async function gotoWithSiteRetry(
       let response = null;
 
       try {
-        recordDiagnostic("navigation-start", { ...describeDiagnosticPage(page), targetUrl: url, label, attempt });
-        response = await page.goto(url, {
-          waitUntil,
-          timeout: Math.max(1000, Number(timeoutMs) || 60000),
+        response = await runNavigation(() => {
+          recordDiagnostic("navigation-start", { ...describeDiagnosticPage(page), targetUrl: url, label, attempt });
+          return page.goto(url, {
+            waitUntil,
+            timeout: Math.max(1000, Number(timeoutMs) || 60000),
+          });
         });
       } catch (error) {
         recordDiagnostic("navigation-failed", { ...describeDiagnosticPage(page), targetUrl: url, label, attempt, error });
-        if (requiresConnectionDecision(error) || !acceptReadySelectorAfterNavigationError || !readySelector) {
+        if (isAbortError(error, signal) || requiresConnectionDecision(error) || !acceptReadySelectorAfterNavigationError || !readySelector) {
           throw error;
         }
 

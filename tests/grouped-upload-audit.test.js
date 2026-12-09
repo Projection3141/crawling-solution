@@ -33,9 +33,9 @@ async function captureAudit(t, options = {}) {
   const { fail = false, response = {}, ...request } = options;
   try {
     result = await requestJsonWithAudit({
-      type: "아카이브",
+      type: "통합 아카이브",
       url: "https://audit.invalid/upload",
-      payload: { type: "아카이브", data: groups },
+      payload: { type: "통합 아카이브", data: groups },
       ...request,
       fetchImpl: async (url, init) => {
         sent = { url, ...init };
@@ -75,7 +75,7 @@ test("failed grouped archive upload still logs the attempted product count", asy
 
 test("empty mall arrays count zero products", async (t) => {
   const { log } = await captureAudit(t, {
-    payload: { type: "아카이브", data: { cheonyu: [], ccdome: [] } },
+    payload: { type: "통합 아카이브", data: { cheonyu: [], ccdome: [] } },
   });
   assert.equal(log.itemCount, 0);
   assert.deepEqual(log.sampleIds, []);

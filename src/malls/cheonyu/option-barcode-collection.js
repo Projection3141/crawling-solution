@@ -1,11 +1,12 @@
 const fs = require("node:fs/promises");
 const { createHash } = require("node:crypto");
-const { chromium } = require("playwright");
+const { chromium } = require("rebrowser-playwright");
 const { ARCHIVE_PATH, updateCheonyuOptionBarcodes } = require("../../utils/product-archive");
+const { ensureArchiveLayout } = require("../../utils/archive-layout");
 const { writeJsonAtomically } = require("../../utils/detail-checkpoint");
 const { bindAbortToBrowser, getLightweightLaunchArgs } = require("../../utils/browser");
 const { classifyCollectionFailure } = require("../../utils/collection-failure");
-const { createCollectionProxy, inferProxyProvider } = require("../../utils/collection-proxy");
+const { createCollectionProxy, inferProxyProvider, ensureDataImpulseTaskProxy, isDataImpulseTaskProxy } = require("../../utils/collection-proxy");
 const { throwIfAborted } = require("../../utils/common");
 const { requireProxy } = require("../../utils/required-proxy");
 const { CHEONYU_SITE, collectListCandidates, resolvePageRange } = require("./site");
@@ -72,7 +73,8 @@ async function runCheonyuOptionBarcodeCollection(input, {
   checkpointPath = `${ARCHIVE_PATH}.option-barcode-checkpoint.json`,
 } = {}) {
   const accounts = uniqueAccounts(input.accounts);
-  const proxy = requireProxy(input.proxy, LABEL);
+  const checkedProxy = requireProxy(input.proxy, LABEL);
+  const proxy = isDataImpulseTaskProxy(input.proxy) ? input.proxy : ensureDataImpulseTaskProxy(checkedProxy, input.proxyProvider);
   const proxyProvider = input.proxyProvider || inferProxyProvider(proxy.server);
   const useSticky = ["decodo", "dataimpulse"].includes(proxyProvider);
   const config = {
@@ -88,6 +90,7 @@ async function runCheonyuOptionBarcodeCollection(input, {
     proxyProvider,
   };
   const scope = JSON.stringify([config.pageStart, config.pageEnd, config.pageSize]);
+  if (checkpointPath === `${ARCHIVE_PATH}.option-barcode-checkpoint.json`) await ensureArchiveLayout();
   let state = await readCheckpoint(checkpointPath, scope, config.pageStart);
   let totalPages = state.totalPages;
   let preferred = 0;
@@ -181,7 +184,7 @@ async function runCheonyuOptionBarcodeCollection(input, {
     const account = accounts[index];
     const sessionConfig = {
       ...config, accountId: account.accountId, accountPw: account.accountPw,
-      proxy: useSticky ? createCollectionProxy(proxy, true, proxyProvider) : proxy,
+      proxy: useSticky && !isDataImpulseTaskProxy(proxy) ? createCollectionProxy(proxy, true, proxyProvider) : proxy,
     };
     const browser = await browserType.launch({ headless: config.headless, args: getLightweightLaunchArgs(config) });
     const release = bindAbortToBrowser(activeSignal, browser);

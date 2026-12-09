@@ -1,20 +1,24 @@
 const cheerio = require("cheerio");
-const { chromium } = require("playwright");
+const { chromium } = require("rebrowser-playwright");
 const { requireProxy } = require("../../utils/required-proxy");
 const { performance } = require("node:perf_hooks");
 const { buildListUrl, isSameCheonyuListUrl, parseListHtml, parseTotalProductCount,
   collectCheonyuPopupStock } = require("./site");
 const { collectCheonyuDetails } = require("./detail");
 const { createCheonyuPopupInventoryItems } = require("./cart-stock");
-const { createNewProductOptionProbe, getDetailOptionHints } = require("./new-product-options");
+const { getDetailOptionHints } = require("./new-product-options");
+const { readNewProductOptionEvidence, buildNewProductOptionResults } = require("./new-product-detail-options");
 const { MATCHED_DEFAULT_OPTION_STOCK } = require("./option-classification");
 const { bindAbortToBrowser, getLightweightLaunchArgs } = require("../../utils/browser");
-const { gotoWithSiteRetry, sleepWithSignal } = require("../../utils/site-safety");
+const { sleepWithSignal } = require("../../utils/site-safety");
+const { gotoCheonyuWithRetry } = require("./request-limiter");
 const { createLifecycleConnection, requireLifecycleLogin } = require("./lifecycle-connection");
 const { readProductArchive } = require("../../utils/product-archive");
 const { qualifiesPopularSurplus, readPopularSurplus } = require("../../utils/popular-surplus");
 const { getProductSourceMall } = require("../../utils/product-schema");
-const { createCollectionProxy } = require("../../utils/collection-proxy");
+const { createCollectionProxy, ensureDataImpulseTaskProxy, isDataImpulseTaskProxy } = require("../../utils/collection-proxy");
+const { classifyCollectionFailure } = require("../../utils/collection-failure");
+const { recordDiagnostic } = require("../../utils/collection-diagnostics");
 const { recordDetailAttempts, recordDetailOutcomes } = require("../../utils/detail-collection-state");
 const { throwIfAborted, formatMs } = require("../../utils/common");
 const { parseNewProductIds } = require("../../utils/new-product-selection");
@@ -99,7 +103,7 @@ function parseLifecyclePage(html, url, pageNo, config) {
 }
 
 async function openPage(page, url, config, signal) {
-  await gotoWithSiteRetry(page, url, { signal, label: "천유 신규 수집 목록", waitUntil: "domcontentloaded",
+  await gotoCheonyuWithRetry(page, url, { signal, listRequest: true, label: "천유 신규 수집 목록", waitUntil: "domcontentloaded",
     timeoutMs: config.navigationTimeoutMs, maxAttempts: 2, handoffProxyFailure: config.collectionKind === "inventory" });
   throwIfAborted(signal);
   const html = await page.content();
@@ -235,7 +239,7 @@ async function collectBestInventory(connection, config, { label, onProgress, onC
     cumulativeCounts.inventoryRowCount += rows.length;
     const complete = missing.length === 0;
     pageRange.pageEnd = Math.max(pageRange.pageEnd, lastPage);
-    if (!popular || complete) {
+    if (complete) {
       Object.assign(pageRange, { collectedLastPage: pageNo, collectedPageCount: pageNo - firstPage + 1 });
     }
     if (complete && (rankedRange ? pageNo === requestedLastPage : scannedCount + unique.length >= limit)) {
@@ -244,7 +248,8 @@ async function collectBestInventory(connection, config, { label, onProgress, onC
     const checkpointRange = { ...pageRange, sourceMonth: null, sourcePage: pageNo, sourceUrl: url };
     throwIfAborted(connection.signal);
     await onCycleArchive?.({ cycleNo: pageNo, pageRange: checkpointRange,
-      completedPages: popular ? (complete ? [pageNo] : []) : undefined,
+      completedPages: complete ? [pageNo] : [],
+      coverage: complete ? null : { partialPage: pageNo, missingProductIds: missing.map(product => String(product.productId)) },
       products: verifiedProducts, inventoryItems: rows, cumulativeCounts: { ...cumulativeCounts } });
     if (missing.length) throw new Error(`팝업에서 ${missing.length}개 상품의 재고를 확인하지 못했습니다 (${missing.map(p => p.productId).join(", ")}). 확인한 재고는 저장했습니다.`);
     signatures.add(signature);
@@ -269,25 +274,30 @@ async function collectBestInventory(connection, config, { label, onProgress, onC
 
 async function runCheonyuLifecycle(config, { browserType = chromium, signal, onProgress = () => {},
   onListPage, onDetailPage, onCycleArchive, deferDetailSuccess = false, now = () => new Date(), probeTunnel, workerConfigs,
-  popularSurplusSnapshot, onWorkerLoginTimeout } = {}) {
+  popularSurplusSnapshot, onWorkerLoginTimeout, newProductTranslationRunId, soldOutResume } = {}) {
   requireProxy(config.proxy, "천유 수집");
-  for (const worker of workerConfigs || []) requireProxy(worker?.proxy, "천유 병렬 수집");
+  const soldOut = config.changeType === "soldOut";
+  const workers = soldOut ? [] : workerConfigs || [];
+  for (const worker of workers) requireProxy(worker?.proxy, "천유 병렬 수집");
+  config = { ...config, proxy: ensureDataImpulseTaskProxy(config.proxy, config.proxyProvider) };
+  const fixedProxy = isDataImpulseTaskProxy(config.proxy);
   if (!["inventory", "newProducts", "changes"].includes(config.collectionKind)) throw new Error("실행할 수 없는 신규 수집 분류입니다.");
   const inventory = config.collectionKind === "inventory";
-  const loggedInCollection = config.collectionKind !== "newProducts";
-  const selectedIds = config.collectionKind === "newProducts" && config.newProductScope === "productIds"
+  const newProducts = config.collectionKind === "newProducts";
+  const selectedIds = newProducts && config.newProductScope === "productIds"
     ? parseNewProductIds(config.newProductIds) : null;
   const inventoryLabel = config.inventoryBest === "popular" ? "인기상품" : BEST_COLLECTIONS[config.inventoryBest]?.label;
   const label = inventory ? `재고 파악 · ${inventoryLabel}` : config.collectionKind === "changes" ? "상품 변동 확인" : "새 제품 수집";
   const startedAt = performance.now();
   throwIfAborted(signal);
-  const archive = loggedInCollection ? null : await readProductArchive();
+  const archive = newProducts ? await readProductArchive() : null;
   const existingIds = new Set(Object.values(archive?.products || {})
     .filter(product => getProductSourceMall(product) === "cheonyu").map(product => String(product.id)));
   const browser = await browserType.launch({ headless: config.headless, args: getLightweightLaunchArgs(config) });
   const release = bindAbortToBrowser(signal, browser);
   const connection = createLifecycleConnection(browser, config, { signal, label, onProgress, probeTunnel,
-    onLoginTimeout: onWorkerLoginTimeout ? error => onWorkerLoginTimeout(0, error) : undefined });
+    loggedIn: !newProducts && !soldOut,
+    onLoginTimeout: !soldOut && onWorkerLoginTimeout ? error => onWorkerLoginTimeout(0, error) : undefined });
   const connections = [connection];
   let optionConnection;
   try {
@@ -296,18 +306,19 @@ async function runCheonyuLifecycle(config, { browserType = chromium, signal, onP
     });
     if (config.collectionKind === "changes") {
       const handlers = { onProgress, onCycleArchive, now };
-      if (workerConfigs?.length) {
-        for (const [offset, workerConfig] of workerConfigs.slice(1).entries()) {
+      if (soldOut) {
+        return await require("./parallel-sold-out").collectParallelSoldOut(connection, config, { ...handlers, soldOutResume });
+      }
+      if (workers.length) {
+        for (const [offset, workerConfig] of workers.slice(1).entries()) {
           const index = offset + 1;
-          connections.push(createLifecycleConnection(browser, workerConfig, { signal, label, onProgress, probeTunnel,
+          const worker = fixedProxy ? { ...workerConfig, proxy: config.proxy } : workerConfig;
+          connections.push(createLifecycleConnection(browser, worker, { signal, label, onProgress, probeTunnel,
             onLoginTimeout: onWorkerLoginTimeout ? error => onWorkerLoginTimeout(index, error) : undefined }));
-        }
-        if (config.changeType === "soldOut") {
-          return await require("./parallel-sold-out").collectParallelSoldOut(connections, config, handlers);
         }
         return await require("./product-changes").collectParallelRestock(connections, config, handlers);
       }
-      return await require("./product-changes").collectProductChanges(connection, config, handlers);
+      return await require("./product-changes").collectRestock(connection, config, handlers);
     }
     const { page, signal: runSignal } = await connection.read(1, current => current);
     const months = selectedIds ? [] : getRecentMonths(now());
@@ -330,9 +341,10 @@ async function runCheonyuLifecycle(config, { browserType = chromium, signal, onP
       scope: selectedIds ? "product-ids" : "recent-months", months,
       ...(selectedIds && { requestedProductIds: selectedIds }) };
     const products = [], detailItems = [], inventoryItems = [], popupOptionItems = [], optionReviewItems = [];
+    const imageReviewItems = [];
     const notFoundProductIds = [];
     const seen = new Set();
-    let pageNo = 0, targetCount = 0, optionTargetCount = 0, optionPendingCount = 0;
+    let pageNo = 0, targetCount = 0, optionTargetCount = 0, optionPendingCount = 0, imagePendingCount = 0;
     for (const scope of scopes) {
       const pageSignatures = new Set();
       for (let sourcePage = 1; sourcePage <= scope.lastPage; sourcePage++) {
@@ -384,59 +396,62 @@ async function runCheonyuLifecycle(config, { browserType = chromium, signal, onP
         const targets = selectedIds ? unique : unique.filter(product => !existingIds.has(String(product.productId)));
         await onListPage?.({ pageNo, pageRange: checkpointRange, products: unique, targets });
         targetCount += targets.length;
-        await recordDetailAttempts({ mall: config.mall, products: targets });
+        await recordDetailAttempts({ mall: config.mall, products: targets, newProductTranslationRunId });
         const details = await collectCheonyuDetails(page, targets, config, progress => onProgress({ ...progress,
           message: `${scope.productId ? `상품번호 ${scope.productId}` : scope.month} · ${progress.message || "새 제품 상세정보 수집"}`,
           currentPage: pageNo, pageRange: checkpointRange, detailTargetCount: targetCount,
           currentDetailIndex: detailItems.length + (Number(progress.currentDetailIndex) || 0) }), runSignal);
         throwIfAborted(runSignal);
-        const successful = details.filter(detail => !detail.detailError);
         const failures = details.filter(detail => detail.detailError);
-        const detailsById = new Map(successful.map(detail => [String(detail.productId), detail]));
+        const parsedDetails = details.filter(detail => !detail.detailError);
+        const imagePending = [];
+        const pageImageReview = [];
+        const imageReady = parsedDetails.filter(detail => {
+          const { checkedUrlCount, issues, pendingFields } = detail.imageVerification;
+          if (issues.length) pageImageReview.push({ productId: detail.productId, productUrl: detail.productUrl,
+            checkedUrlCount, pendingFields, issues });
+          if (!pendingFields.length) return true;
+          imagePending.push({ ...detail, detailError: "이미지 로드를 확인하지 못해 상품 저장을 보류했습니다." });
+          return false;
+        });
+        imageReviewItems.push(...pageImageReview);
+        imagePendingCount += imagePending.length;
+        if (imagePending.length) onProgress({ stage: "image-verification", level: "warn", currentPage: pageNo,
+          imagePendingCount, message: `상품 ${imagePending.length}개의 저장을 이미지 확인까지 보류합니다. 옵션이 있는 상품은 바코드 확인을 계속합니다.` });
+        const detailsById = new Map(parsedDetails.map(detail => [String(detail.productId), detail]));
         const optionTargets = [];
         for (const product of targets) {
           const detail = detailsById.get(String(product.productId));
-          if (!detail || detail.detailOptionKind === "single" ||
-              (!product.hasOptionHint && detail.detailOptionKind !== "unknown" && !getDetailOptionHints(detail).length)) continue;
+          if (!detail || detail.detailOptionKind === "single" || (!detail.detailOptionBarcodes?.length &&
+              !product.hasOptionHint && detail.detailOptionKind !== "unknown" && !getDetailOptionHints(detail).length)) continue;
           optionTargets.push({ ...product, detailOptions: detail.detailOptions,
             detailOptionKind: detail.detailOptionKind, detailOptionReason: detail.detailOptionReason,
+            detailOptionBarcodes: detail.detailOptionBarcodes,
             representativeStockQuantity: detail.representativeStockQuantity ?? product.representativeStockQuantity,
             barcode: detail.barcode,
             isSoldOut: product.isSoldOut || detail.saleStatus === "SOLD_OUT" });
         }
         optionTargetCount += optionTargets.length;
         const optionProductIds = new Set(optionTargets.map(product => String(product.productId)));
-        const optionCandidates = optionTargets.filter(product => product.isSoldOut
-          ? getDetailOptionHints(product).length > 0 : config.newProductOptionAccount);
-        let pageOptions = { inventoryItems: [], popupOptionItems: [], optionReviewItems: [] };
+        let evidence = {};
         let optionFailure;
-        if (optionCandidates.length) {
-          const ambiguous = optionCandidates.filter(product => product.detailOptionKind === "unknown");
-          if (ambiguous.length) onProgress({ stage: "option-verification", currentPage: pageNo,
-            message: `상세에서 옵션 여부가 불명확한 ${ambiguous.length}개 상품을 로그인 후 팝업으로 확인합니다: ${ambiguous.map(product => product.productId).join(", ")}` });
-          const cartConfig = { ...config, anonymousCollection: false };
-          const readOptions = createNewProductOptionProbe(cartConfig, { listUrl: url, sourcePage, products: optionCandidates,
-            onProgress: progress => onProgress({ ...progress, currentPage: pageNo, pageRange: checkpointRange }) });
+        if (config.newProductOptionAccount && optionTargets.some(product => !product.isSoldOut || !product.detailOptionBarcodes?.length)) {
+          const stockConfig = { ...config, anonymousCollection: false, listUrl: url };
           try {
-            if (optionCandidates.some(product => !product.isSoldOut)) {
-              optionConnection ||= createLifecycleConnection(browser, {
-                ...cartConfig, proxy: createCollectionProxy(config.proxy, true, config.proxyProvider),
-              }, { signal: runSignal, label: "새 제품 옵션", onProgress, probeTunnel, loggedIn: true });
-              pageOptions = await optionConnection.read(pageNo, readOptions);
-            } else {
-              pageOptions = await readOptions({});
-            }
+            optionConnection ||= createLifecycleConnection(browser, {
+              ...stockConfig, proxy: fixedProxy ? config.proxy : createCollectionProxy(config.proxy, true, config.proxyProvider),
+            }, { signal: runSignal, label: "새 제품 옵션", onProgress, probeTunnel, loggedIn: true });
+            onProgress({ stage: "option-verification", currentPage: pageNo, pageRange: checkpointRange,
+              message: `새 상품 ${optionTargets.length}개의 상세 팝업과 옵션 재고를 확인합니다.` });
+            evidence = await optionConnection.read(pageNo, current => readNewProductOptionEvidence(current, {
+              stockConfig, sourcePage, products: optionTargets,
+            }));
           } catch (error) {
             optionFailure = error;
-            if (readOptions.hasPendingCart()) {
-              optionFailure = Object.assign(new Error("새 제품 옵션 확인 중 추가한 장바구니 행의 정리를 확인하지 못했습니다. 장바구니를 확인하세요.", { cause: error }),
-                { code: "CART_CLEANUP_INCOMPLETE" });
-              onProgress({ stage: "inventory", level: "warn", currentPage: pageNo, message: optionFailure.message });
-            }
           }
         }
-        if (runSignal.aborted && optionFailure?.code === "CART_CLEANUP_INCOMPLETE") throw optionFailure;
         throwIfAborted(runSignal);
+        const pageOptions = buildNewProductOptionResults(optionTargets, evidence, config);
         const pageReview = new Map((pageOptions.optionReviewItems || []).map(item => [item.productId, item]));
         optionReviewItems.push(...pageReview.values());
         const verified = new Set(pageOptions.inventoryItems.map(row => String(row.productId)));
@@ -444,8 +459,9 @@ async function runCheonyuLifecycle(config, { browserType = chromium, signal, onP
           .filter(row => row.hasOption === false && row.optionClassificationReason === MATCHED_DEFAULT_OPTION_STOCK)
           .map(row => String(row.productId)));
         const completed = [], pending = [];
-        for (const detail of successful) {
+        for (const detail of imageReady) {
           const id = String(detail.productId);
+          const detailOptionBarcodes = evidence.detailById?.get(id);
           if (optionProductIds.has(id) && !verified.has(id)) {
             pending.push({ ...detail, detailError: pageReview.has(id)
               ? "옵션 정보를 검토할 때까지 상품 저장을 보류했습니다."
@@ -453,16 +469,22 @@ async function runCheonyuLifecycle(config, { browserType = chromium, signal, onP
           } else completed.push(pageOptions.singleProductIds?.includes(id)
             ? { ...detail, detailOptions: "[]", detailOptionKind: "single",
               detailOptionReason: matchedStockSingles.has(id) ? MATCHED_DEFAULT_OPTION_STOCK : "EXPLICIT_NO_OPTION" }
-            : detail);
+            : detailOptionBarcodes ? { ...detail, detailOptionBarcodes } : detail);
         }
         optionPendingCount += pending.length;
         if (pending.length) onProgress({ stage: "option-pending", level: "warn", currentPage: pageNo, optionPendingCount,
           message: `옵션 정보 확인을 마치지 못한 상품 ${pending.length}개를 보류했습니다.` });
         // Keep pending option products out of the archive so the next run can retry them.
-        await onDetailPage?.({ pageNo, pageRange: checkpointRange, products: targets,
-          inventoryItems: pageOptions.inventoryItems, detailItems: completed });
-        if (onDetailPage) await recordDetailOutcomes({ mall: config.mall,
-          detailItems: [...failures, ...pending, ...(deferDetailSuccess ? [] : completed)] });
+        try {
+          await onDetailPage?.({ pageNo, pageRange: checkpointRange, products: targets,
+            inventoryItems: pageOptions.inventoryItems, detailItems: completed, imageReviewItems: pageImageReview });
+          if (onDetailPage) await recordDetailOutcomes({ mall: config.mall,
+            detailItems: [...failures, ...imagePending, ...pending, ...(deferDetailSuccess ? [] : completed)] });
+        } catch (saveError) {
+          if (!optionFailure || !classifyCollectionFailure(optionFailure).stopAutoRepeat) throw saveError;
+          recordDiagnostic("checkpoint.failed", { pageNo, error: saveError });
+          throw optionFailure;
+        }
         if (optionFailure) throw optionFailure;
         if (failures.length) throw new Error(`${scope.productId ? `상품번호 ${scope.productId}` : `${scope.month} ${sourcePage}페이지`} 새 상품 ${failures.length}개의 상세 수집에 실패했습니다. 다음 실행에서 다시 확인합니다.`);
         detailItems.push(...completed);
@@ -476,11 +498,13 @@ async function runCheonyuLifecycle(config, { browserType = chromium, signal, onP
         anonymousCollection: true, inventoryBest: config.inventoryBest, months, pageRange,
         newProductScope: config.newProductScope || "recentMonths", notFoundProductIds,
         collectedProductCount: products.length, targetProductCount: targetCount,
-        optionTargetCount, optionPendingCount, optionBarcodeCount: inventoryItems.filter(row => row.barcode).length,
+        optionTargetCount, optionPendingCount, optionBarcodeCount: inventoryItems.filter(row => row.hasOption && row.barcode).length,
         optionReviewCount: optionReviewItems.length, optionReviewItems,
+         imageReviewCount: imageReviewItems.length, imageReviewItems, imagePendingCount,
         detailTargetCount: targetCount, detailCandidateCount: products.length,
         detailItemCount: detailItems.length, productSummaryCount: 0, elapsedMs, elapsedText: formatMs(elapsedMs) } };
   } catch (error) {
+    if (classifyCollectionFailure(error).kind === "cart-state") throw error;
     throw connection.getBlockError() || error;
   } finally {
     await optionConnection?.close();
